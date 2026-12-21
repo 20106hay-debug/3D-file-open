@@ -118,6 +118,9 @@ interface CacheStatusPopoverProps {
   onRefresh: () => Promise<void>;
   onClearCaches: () => Promise<boolean>;
   onClearSavedState: () => void;
+  onCheckUpdates?: () => Promise<'updated' | 'up-to-date' | 'error'>;
+  onApplyUpdate?: () => Promise<void>;
+  onForceRefresh?: () => Promise<void>;
 }
 
 export function CacheStatusControl({
@@ -129,6 +132,9 @@ export function CacheStatusControl({
   onRefresh,
   onClearCaches,
   onClearSavedState,
+  onCheckUpdates,
+  onApplyUpdate,
+  onForceRefresh,
 }: CacheStatusPopoverProps) {
   const [open, setOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -145,15 +151,32 @@ export function CacheStatusControl({
     setNotice(ok ? '已清除離線快取（重新整理後可重建）' : '無法清除快取');
   };
 
+  const handleCheckUpdateClick = async () => {
+    if (!onCheckUpdates) {
+      await onRefresh();
+      return;
+    }
+    const res = await onCheckUpdates();
+    if (res === 'updated') {
+      setNotice('發現新版本，可立即點選「套用新版本並重載」');
+    } else if (res === 'up-to-date') {
+      setNotice('目前已經是最新版本');
+    } else {
+      setNotice('無法檢查更新（目前可能處於離線或未啟用 SW）');
+    }
+  };
+
   const handleClearStateClick = () => {
     onClearSavedState();
     setNotice('已清除本地已存狀態與分頁記錄');
   };
 
   const swSummary = cacheStatus.registered
-    ? cacheStatus.ready
-      ? `已啟用 (${cacheStatus.totalCount})`
-      : '註冊中'
+    ? cacheStatus.hasUpdateWaiting
+      ? '有新版本'
+      : cacheStatus.ready
+        ? `已啟用 (${cacheStatus.totalCount})`
+        : '註冊中'
     : '未啟用';
 
   return (
@@ -163,7 +186,11 @@ export function CacheStatusControl({
         onClick={handleToggle}
         data-testid="cache-status-btn"
         aria-expanded={open}
-        className="min-h-[28px] px-2 rounded-md border border-white/10 bg-slate-800 hover:bg-slate-700 text-[11px] font-medium text-slate-200 flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+        className={`min-h-[28px] px-2 rounded-md border text-[11px] font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+          cacheStatus.hasUpdateWaiting
+            ? 'border-sky-400/60 bg-sky-950/60 text-sky-200 hover:bg-sky-900/60'
+            : 'border-white/10 bg-slate-800 hover:bg-slate-700 text-slate-200'
+        }`}
       >
         <HardDrive className="w-3 h-3 text-sky-400 shrink-0" aria-hidden="true" />
         <span>快取狀態: {swSummary}</span>
@@ -199,7 +226,7 @@ export function CacheStatusControl({
             <div className="flex items-center justify-between gap-2">
               <span className="text-slate-400 shrink-0">Service Worker</span>
               <span className="text-slate-100">
-                {cacheStatus.registered ? (cacheStatus.ready ? '已就緒' : '註冊中') : '未註冊'}
+                {cacheStatus.registered ? (cacheStatus.ready ? '已就緒' : '註冊中') : '未註冊'} · {cacheStatus.scope}
               </span>
             </div>
             <div className="flex items-start justify-between gap-2">
@@ -240,14 +267,27 @@ export function CacheStatusControl({
             </div>
           )}
 
+          {cacheStatus.hasUpdateWaiting && onApplyUpdate && (
+            <button
+              type="button"
+              onClick={() => void onApplyUpdate()}
+              data-testid="apply-sw-update-btn"
+              className="w-full min-h-[36px] px-3 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>套用新版本並重載</span>
+            </button>
+          )}
+
           <div className="grid grid-cols-2 gap-1.5">
             <button
               type="button"
-              onClick={() => void onRefresh()}
+              onClick={() => void handleCheckUpdateClick()}
+              data-testid="check-sw-update-btn"
               className="min-h-[34px] px-2 rounded-lg border border-white/10 bg-slate-800 hover:bg-slate-700 text-[11px] font-medium text-slate-200 flex items-center justify-center gap-1 cursor-pointer"
             >
               <RefreshCw className="w-3 h-3" aria-hidden="true" />
-              <span>重新整理</span>
+              <span>檢查更新</span>
             </button>
             <button
               type="button"
@@ -259,15 +299,29 @@ export function CacheStatusControl({
               <span>清除快取</span>
             </button>
           </div>
-          <button
-            type="button"
-            onClick={handleClearStateClick}
-            data-testid="clear-saved-state-btn"
-            className="w-full min-h-[36px] px-3 rounded-lg border border-red-500/35 bg-red-950/35 hover:bg-red-950/55 text-xs font-medium text-red-200 flex items-center justify-center gap-1.5 cursor-pointer"
-          >
-            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>清除已存狀態</span>
-          </button>
+
+          <div className="grid grid-cols-2 gap-1.5">
+            {onForceRefresh && (
+              <button
+                type="button"
+                onClick={() => void onForceRefresh()}
+                data-testid="force-refresh-btn"
+                className="min-h-[36px] px-2 rounded-lg border border-sky-500/40 bg-sky-950/40 hover:bg-sky-900/50 text-[11px] font-semibold text-sky-200 flex items-center justify-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                <span>強制刷新版本</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleClearStateClick}
+              data-testid="clear-saved-state-btn"
+              className={`${onForceRefresh ? '' : 'col-span-2 '}min-h-[36px] px-2 rounded-lg border border-red-500/35 bg-red-950/35 hover:bg-red-950/55 text-[11px] font-medium text-red-200 flex items-center justify-center gap-1 cursor-pointer`}
+            >
+              <Trash2 className="w-3 h-3" aria-hidden="true" />
+              <span>清除已存狀態</span>
+            </button>
+          </div>
         </div>
       )}
     </div>

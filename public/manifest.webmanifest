@@ -1,41 +1,41 @@
 {
-  "id": "/",
+  "id": "./",
   "name": "HK CSDI 3D Map Viewer",
   "short_name": "CSDI 3D",
   "description": "Mobile-optimized local multi-tab 3D OBJ/MTL/ZIP & folder viewer for Hong Kong CSDI Tile-based models with offline PWA support.",
-  "start_url": "/",
-  "scope": "/",
+  "start_url": "./",
+  "scope": "./",
   "display": "standalone",
   "background_color": "#020617",
   "theme_color": "#0f172a",
   "icons": [
     {
-      "src": "/icon.svg",
+      "src": "./icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any"
     },
     {
-      "src": "/pwa-192x192.png",
+      "src": "./pwa-192x192.png",
       "sizes": "192x192",
       "type": "image/png",
       "purpose": "any"
     },
     {
-      "src": "/pwa-512x512.png",
+      "src": "./pwa-512x512.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any"
     },
     {
-      "src": "/pwa-maskable-512x512.png",
+      "src": "./pwa-maskable-512x512.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "maskable"
     }
   ],
   "share_target": {
-    "action": "/?share=1",
+    "action": "./?share=1",
     "method": "GET",
     "params": {
       "title": "title",
@@ -45,7 +45,7 @@
   },
   "file_handlers": [
     {
-      "action": "/?share=1",
+      "action": "./?share=1",
       "accept": {
         "application/zip": [".zip"],
         "text/plain": [".obj", ".mtl"]

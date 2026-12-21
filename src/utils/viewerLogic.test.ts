@@ -742,19 +742,34 @@ test('sessionPersistence persists lightweight metadata only, enforces caps, hand
   clearPersistedSession(mockStorage);
   assert.equal(estimatePersistedBytes(mockStorage), 0);
 
-  // 6. PWA artifacts & standalone HTML markers
+  // 6. PWA artifacts, subpath compatibility, safe SW HTML caching, ErrorBoundary & deploy workflow
   const swSrc = fs.readFileSync('public/sw.js', 'utf8');
   assert.ok(swSrc.includes('PRECACHE_URLS'));
+  assert.ok(swSrc.includes('self.registration.scope'));
+  assert.ok(swSrc.includes('isCacheableHtmlResponse'));
+  assert.ok(swSrc.includes('isCacheableAssetResponse'));
+  assert.ok(swSrc.includes('FORCE_REFRESH'));
   assert.ok(swSrc.includes('GET_CACHE_STATUS'));
   assert.ok(swSrc.includes('CLEAR_CACHES'));
   assert.ok(swSrc.includes('csdi-3d-viewer.html'));
 
   const manifest = JSON.parse(fs.readFileSync('public/manifest.webmanifest', 'utf8'));
-  assert.equal(manifest.id, '/');
-  assert.equal(manifest.scope, '/');
-  assert.ok(manifest.icons.some((i: { sizes: string }) => i.sizes === '192x192'));
+  assert.equal(manifest.id, './');
+  assert.equal(manifest.start_url, './');
+  assert.equal(manifest.scope, './');
+  assert.ok(manifest.icons.some((i: { src: string; sizes: string }) => i.sizes === '192x192' && i.src.startsWith('./')));
   assert.ok(manifest.icons.some((i: { sizes: string; purpose?: string }) => i.sizes === '512x512' && i.purpose === 'any'));
   assert.ok(manifest.icons.some((i: { sizes: string; purpose?: string }) => i.sizes === '512x512' && i.purpose === 'maskable'));
+
+  const mainTsx = fs.readFileSync('src/main.tsx', 'utf8');
+  assert.ok(mainTsx.includes('AppErrorBoundary'));
+  assert.ok(mainTsx.includes('unhandledrejection'));
+  assert.ok(mainTsx.includes('forceClearAndReload'));
+
+  const workflow = fs.readFileSync('.github/workflows/deploy-pages.yml', 'utf8');
+  assert.ok(workflow.includes('/3D-file-open/'));
+  assert.ok(workflow.includes('upload-pages-artifact'));
+  assert.ok(workflow.includes('deploy-pages'));
 
   const html = buildStandaloneSingleFileHtml();
   assert.ok(html.includes('csdi_3d_viewer_session_v1'));

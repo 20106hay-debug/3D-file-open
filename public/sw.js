@@ -1,25 +1,41 @@
 /* eslint-disable no-restricted-globals */
 /**
- * Service Worker for HK CSDI 3D Map Viewer (Offline App Shell + Graceful CDN Caching)
- * - Precaches app shell, manifest, icons, and standalone HTML viewer.
- * - Never intercepts blob:, data:, chrome-extension:, or non-GET requests.
- * - Provides postMessage inspection & cache reset for in-app troubleshooting.
+ * Service Worker for HK CSDI 3D Map Viewer (Offline App Shell + Safe Subpath & Cache Busting)
+ * - Resolves all shell precache URLs relative to self.registration.scope (works at / or /3D-file-open/).
+ * - Never caches failed, non-200, or error HTML responses, and never caches HTML 404 pages as JS/CSS.
+ * - Supports SKIP_WAITING, FORCE_REFRESH, GET_CACHE_STATUS, and CLEAR_CACHES messages.
  */
 
-const CACHE_VERSION = 'csdi-3d-v1';
+const CACHE_VERSION = 'csdi-3d-v2';
 const SHELL_CACHE = `${CACHE_VERSION}-shell`;
 const RUNTIME_CACHE = `${CACHE_VERSION}-runtime`;
 
-const PRECACHE_URLS = [
-  '/',
-  '/index.html',
-  '/manifest.webmanifest',
-  '/icon.svg',
-  '/pwa-192x192.png',
-  '/pwa-512x512.png',
-  '/apple-touch-icon.png',
-  '/csdi-3d-viewer.html',
+const PRECACHE_RELATIVE_URLS = [
+  '',
+  'index.html',
+  'manifest.webmanifest',
+  'icon.svg',
+  'pwa-192x192.png',
+  'pwa-512x512.png',
+  'apple-touch-icon.png',
+  'csdi-3d-viewer.html',
 ];
+
+function getScopeInfo() {
+  const scopeHref =
+    (self.registration && self.registration.scope) ||
+    new URL('./', self.location.href).href;
+  const scopeUrl = new URL(scopeHref);
+  const scopePath = scopeUrl.pathname.endsWith('/') ? scopeUrl.pathname : `${scopeUrl.pathname}/`;
+  return { scopeHref, scopePath };
+}
+
+function buildPrecacheUrls() {
+  const { scopeHref } = getScopeInfo();
+  return PRECACHE_RELATIVE_URLS.map((rel) => new URL(rel, scopeHref).href);
+}
+
+const PRECACHE_URLS = buildPrecacheUrls();
 
 const CDN_HOSTS = new Set([
   'cdn.jsdelivr.net',
@@ -28,14 +44,25 @@ const CDN_HOSTS = new Set([
 ]);
 
 self.addEventListener('install', (event) => {
+  const urlsToCache = buildPrecacheUrls();
   event.waitUntil(
     caches
       .open(SHELL_CACHE)
       .then((cache) =>
         Promise.allSettled(
-          PRECACHE_URLS.map((url) =>
-            cache.add(new Request(url, { cache: 'reload' })).catch(() => null),
-          ),
+          urlsToCache.map(async (url) => {
+            const res = await fetch(new Request(url, { cache: 'reload' })).catch(() => null);
+            if (!res) return null;
+            const isHtml = url.endsWith('.html') || url.endsWith('/');
+            if (isHtml) {
+              if (await isCacheableHtmlResponse(res)) {
+                await cache.put(url, res);
+              }
+            } else if (isCacheableAssetResponse(url, res)) {
+              await cache.put(url, res);
+            }
+            return null;
+          }),
         ),
       )
       .then(() => self.skipWaiting()),
@@ -57,18 +84,60 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-function isCacheableHttpResponse(res) {
-  if (!res) return false;
-  return res.status === 200 || res.type === 'opaque';
+async function isCacheableHtmlResponse(res) {
+  if (!res || !res.ok || res.status !== 200 || res.type === 'opaque') {
+    return false;
+  }
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('text/html')) {
+    return false;
+  }
+  try {
+    const text = await res.clone().text();
+    if (!text || text.trim().length < 60) return false;
+    // Reject obvious hosting 404/error templates that lack our app root/title markers
+    const hasAppMarker =
+      text.includes('id="root"') ||
+      text.includes("id='root'") ||
+      text.includes('HK CSDI 3D');
+    return hasAppMarker;
+  } catch {
+    return false;
+  }
 }
 
-async function networkFirst(request, fallbackUrl) {
+function isCacheableAssetResponse(requestUrl, res) {
+  if (!res) return false;
+  if (res.type === 'opaque') return true;
+  if (!res.ok || res.status !== 200) return false;
+
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  // Never cache an HTML 404 page under a JS/CSS/manifest/image cache entry
+  if (
+    /\.(?:js|mjs|css|svg|png|jpe?g|webp|woff2?|ico|webmanifest)(?:\?|$)/i.test(requestUrl) &&
+    contentType.includes('text/html')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+async function networkFirstHtml(request, fallbackRelativePath) {
+  const { scopeHref } = getScopeInfo();
+  const fallbackUrl = fallbackRelativePath ? new URL(fallbackRelativePath, scopeHref).href : null;
   const cache = await caches.open(SHELL_CACHE);
+
   try {
     const response = await fetch(request);
-    if (isCacheableHttpResponse(response)) {
+    if (await isCacheableHtmlResponse(response)) {
       cache.put(request, response.clone()).catch(() => {});
+      if (fallbackUrl) {
+        cache.put(fallbackUrl, response.clone()).catch(() => {});
+      }
+      return response;
     }
+
+    // Server returned an error page (e.g. 404/500) or non-HTML: do NOT cache it.
     return response;
   } catch {
     const cached = await caches.match(request);
@@ -87,6 +156,32 @@ async function networkFirst(request, fallbackUrl) {
   }
 }
 
+async function networkFirstAsset(request) {
+  const cache = await caches.open(RUNTIME_CACHE);
+  try {
+    const response = await fetch(request);
+    if (isCacheableAssetResponse(request.url, response)) {
+      cache.put(request, response.clone()).catch(() => {});
+    }
+    return response;
+  } catch {
+    const cached = await caches.match(request);
+    if (cached) return cached;
+    return new Response('Offline: resource not cached', {
+      status: 503,
+      statusText: 'Service Unavailable (Offline)',
+      headers: {
+        'Content-Type': request.url.endsWith('.js') || request.url.endsWith('.mjs')
+          ? 'application/javascript; charset=utf-8'
+          : request.url.endsWith('.css')
+            ? 'text/css; charset=utf-8'
+            : 'text/plain; charset=utf-8',
+        'X-CSDI-Offline-Miss': '1',
+      },
+    });
+  }
+}
+
 async function cacheFirst(request, isCdn) {
   const cached = await caches.match(request);
   if (cached) return cached;
@@ -94,12 +189,11 @@ async function cacheFirst(request, isCdn) {
   const cache = await caches.open(RUNTIME_CACHE);
   try {
     const response = await fetch(request);
-    if (isCacheableHttpResponse(response)) {
+    if (isCacheableAssetResponse(request.url, response)) {
       cache.put(request, response.clone()).catch(() => {});
     }
     return response;
   } catch {
-    // Graceful non-hanging offline failure response so callers/UI can show a clear notice
     return new Response(
       isCdn
         ? '/* Offline: CDN resource unavailable in cache */'
@@ -136,43 +230,50 @@ self.addEventListener('fetch', (event) => {
 
   const sameOrigin = url.origin === self.location.origin;
   const isCdn = CDN_HOSTS.has(url.hostname);
+  const { scopePath } = getScopeInfo();
+
+  if (sameOrigin && !url.pathname.startsWith(scopePath)) {
+    return;
+  }
+
+  const relPath = sameOrigin ? url.pathname.slice(scopePath.length) : '';
 
   // Skip Vite dev HMR / ping / module endpoints so dev server never stalls or serves stale modules
   if (
     sameOrigin &&
-    (url.pathname.startsWith('/@vite') ||
-      url.pathname.startsWith('/__vite') ||
-      url.pathname.startsWith('/@fs/') ||
-      url.pathname.startsWith('/@id/') ||
-      url.pathname.startsWith('/node_modules/') ||
-      url.pathname.startsWith('/src/'))
+    (relPath.startsWith('@vite') ||
+      relPath.startsWith('__vite') ||
+      relPath.startsWith('@fs/') ||
+      relPath.startsWith('@id/') ||
+      relPath.startsWith('node_modules/') ||
+      relPath.startsWith('src/'))
   ) {
     return;
   }
 
   // Navigation requests (app shell & standalone HTML)
-  if (req.mode === 'navigate' || (sameOrigin && (url.pathname === '/' || url.pathname.endsWith('.html')))) {
-    const fallback = url.pathname.endsWith('csdi-3d-viewer.html')
-      ? '/csdi-3d-viewer.html'
-      : '/index.html';
-    event.respondWith(networkFirst(req, fallback));
+  if (req.mode === 'navigate' || (sameOrigin && (relPath === '' || relPath.endsWith('.html')))) {
+    const fallbackRel = relPath.endsWith('csdi-3d-viewer.html')
+      ? 'csdi-3d-viewer.html'
+      : 'index.html';
+    event.respondWith(networkFirstHtml(req, fallbackRel));
     return;
   }
 
-  // Manifest, icons, hashed /assets/*, images, fonts (same-origin static assets)
+  // Manifest, icons, hashed assets/*, images, fonts (same-origin static assets)
   if (
     sameOrigin &&
-    (url.pathname === '/manifest.webmanifest' ||
-      url.pathname.startsWith('/assets/') ||
-      /\.(?:svg|png|jpg|jpeg|webp|woff2?|ico)$/i.test(url.pathname))
+    (relPath === 'manifest.webmanifest' ||
+      relPath.startsWith('assets/') ||
+      /\.(?:svg|png|jpg|jpeg|webp|woff2?|ico)$/i.test(relPath))
   ) {
     event.respondWith(cacheFirst(req, false));
     return;
   }
 
   // Other same-origin JS/CSS/MJS (network-first with offline cache fallback)
-  if (sameOrigin && /\.(?:js|mjs|css)$/i.test(url.pathname)) {
-    event.respondWith(networkFirst(req));
+  if (sameOrigin && /\.(?:js|mjs|css)$/i.test(relPath)) {
+    event.respondWith(networkFirstAsset(req));
     return;
   }
 
@@ -191,6 +292,21 @@ self.addEventListener('message', (event) => {
     return;
   }
 
+  if (data.type === 'FORCE_REFRESH') {
+    event.waitUntil(
+      (async () => {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+        await self.skipWaiting();
+        await self.clients.claim();
+        const payload = { refreshed: true, clearedCaches: keys.length };
+        if (port) port.postMessage(payload);
+        else if (event.source) event.source.postMessage({ type: 'FORCE_REFRESH_DONE', ...payload });
+      })(),
+    );
+    return;
+  }
+
   if (data.type === 'GET_CACHE_STATUS') {
     event.waitUntil(
       (async () => {
@@ -202,6 +318,7 @@ self.addEventListener('message', (event) => {
         ]);
         const payload = {
           version: CACHE_VERSION,
+          scope: getScopeInfo().scopePath,
           shellCount: shellKeys.length,
           runtimeCount: runtimeKeys.length,
           totalCount: shellKeys.length + runtimeKeys.length,

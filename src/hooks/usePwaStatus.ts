@@ -3,6 +3,8 @@ import { useCallback, useEffect, useState } from 'react';
 export interface SwCacheStatus {
   registered: boolean;
   ready: boolean;
+  hasUpdateWaiting: boolean;
+  scope: string;
   version: string;
   shellCount: number;
   runtimeCount: number;
@@ -18,6 +20,8 @@ interface BeforeInstallPromptEvent extends Event {
 const DEFAULT_CACHE_STATUS: SwCacheStatus = {
   registered: false,
   ready: false,
+  hasUpdateWaiting: false,
+  scope: './',
   version: '-',
   shellCount: 0,
   runtimeCount: 0,
@@ -25,7 +29,23 @@ const DEFAULT_CACHE_STATUS: SwCacheStatus = {
   error: null,
 };
 
-function sendSwMessage<T>(sw: ServiceWorker, message: Record<string, unknown>, timeoutMs = 1500): Promise<T | null> {
+function resolveSwUrls(): { swUrl: string; swScope: string } {
+  const baseEnv = import.meta.env.BASE_URL || './';
+  const baseUrl =
+    baseEnv === './'
+      ? new URL('./', window.location.href)
+      : new URL(baseEnv.endsWith('/') ? baseEnv : `${baseEnv}/`, window.location.origin);
+  return {
+    swUrl: new URL('sw.js', baseUrl).href,
+    swScope: baseUrl.href,
+  };
+}
+
+function sendSwMessage<T>(
+  sw: ServiceWorker,
+  message: Record<string, unknown>,
+  timeoutMs = 1500,
+): Promise<T | null> {
   return new Promise((resolve) => {
     const channel = new MessageChannel();
     const timer = window.setTimeout(() => resolve(null), timeoutMs);
@@ -70,15 +90,20 @@ export function useServiceWorkerCache() {
       return;
     }
     try {
-      const reg = await navigator.serviceWorker.getRegistration();
+      const { swScope } = resolveSwUrls();
+      const reg =
+        (await navigator.serviceWorker.getRegistration(swScope)) ||
+        (await navigator.serviceWorker.getRegistration());
       const sw = navigator.serviceWorker.controller || reg?.active || reg?.waiting || reg?.installing;
       if (!reg) {
         setStatus(DEFAULT_CACHE_STATUS);
         return;
       }
+      const hasWaiting = Boolean(reg.waiting && navigator.serviceWorker.controller);
       if (sw) {
         const res = await sendSwMessage<{
           version: string;
+          scope?: string;
           shellCount: number;
           runtimeCount: number;
           totalCount: number;
@@ -87,6 +112,8 @@ export function useServiceWorkerCache() {
           setStatus({
             registered: true,
             ready: true,
+            hasUpdateWaiting: hasWaiting,
+            scope: res.scope || new URL(reg.scope).pathname,
             version: res.version,
             shellCount: res.shellCount,
             runtimeCount: res.runtimeCount,
@@ -108,6 +135,8 @@ export function useServiceWorkerCache() {
         setStatus({
           registered: true,
           ready: Boolean(reg.active),
+          hasUpdateWaiting: hasWaiting,
+          scope: new URL(reg.scope).pathname,
           version: keys[0] || 'active',
           shellCount: total,
           runtimeCount: 0,
@@ -116,7 +145,13 @@ export function useServiceWorkerCache() {
         });
         return;
       }
-      setStatus({ ...DEFAULT_CACHE_STATUS, registered: true, ready: Boolean(reg.active) });
+      setStatus({
+        ...DEFAULT_CACHE_STATUS,
+        registered: true,
+        ready: Boolean(reg.active),
+        hasUpdateWaiting: hasWaiting,
+        scope: new URL(reg.scope).pathname,
+      });
     } catch (err) {
       setStatus({
         ...DEFAULT_CACHE_STATUS,
@@ -127,7 +162,10 @@ export function useServiceWorkerCache() {
 
   const clearOfflineCaches = useCallback(async () => {
     try {
-      const reg = await navigator.serviceWorker?.getRegistration();
+      const { swScope } = resolveSwUrls();
+      const reg =
+        (await navigator.serviceWorker?.getRegistration(swScope)) ||
+        (await navigator.serviceWorker?.getRegistration());
       const sw = navigator.serviceWorker?.controller || reg?.active;
       if (sw) {
         await sendSwMessage(sw, { type: 'CLEAR_CACHES' });
@@ -143,6 +181,66 @@ export function useServiceWorkerCache() {
     }
   }, [refreshCacheStatus]);
 
+  const checkForUpdates = useCallback(async (): Promise<'updated' | 'up-to-date' | 'error'> => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return 'error';
+    try {
+      const { swScope } = resolveSwUrls();
+      const reg =
+        (await navigator.serviceWorker.getRegistration(swScope)) ||
+        (await navigator.serviceWorker.getRegistration());
+      if (!reg) return 'error';
+      await reg.update();
+      await refreshCacheStatus();
+      return reg.waiting ? 'updated' : 'up-to-date';
+    } catch {
+      return 'error';
+    }
+  }, [refreshCacheStatus]);
+
+  const applyUpdateAndReload = useCallback(async () => {
+    try {
+      const { swScope } = resolveSwUrls();
+      const reg =
+        (await navigator.serviceWorker?.getRegistration(swScope)) ||
+        (await navigator.serviceWorker?.getRegistration());
+      if (reg?.waiting) {
+        reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+        window.setTimeout(() => window.location.reload(), 300);
+        return;
+      }
+      window.location.reload();
+    } catch {
+      window.location.reload();
+    }
+  }, []);
+
+  const forceRefreshApp = useCallback(async () => {
+    try {
+      const { swScope } = resolveSwUrls();
+      const reg =
+        (await navigator.serviceWorker?.getRegistration(swScope)) ||
+        (await navigator.serviceWorker?.getRegistration());
+      const sw = navigator.serviceWorker?.controller || reg?.active || reg?.waiting;
+      if (sw) {
+        await sendSwMessage(sw, { type: 'FORCE_REFRESH' }, 1000);
+      }
+      const regs = await navigator.serviceWorker?.getRegistrations();
+      if (regs) {
+        await Promise.all(regs.map((r) => r.unregister()));
+      }
+      if (typeof caches !== 'undefined') {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+    } catch {
+      // Proceed to reload regardless
+    }
+    const sep = window.location.search ? '&' : '?';
+    window.location.replace(
+      `${window.location.pathname}${window.location.search}${sep}_r=${Date.now()}`,
+    );
+  }, []);
+
   useEffect(() => {
     if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
     if (window.location.protocol !== 'http:' && window.location.protocol !== 'https:') return;
@@ -150,7 +248,8 @@ export function useServiceWorkerCache() {
     let cancelled = false;
     const register = async () => {
       try {
-        const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+        const { swUrl, swScope } = resolveSwUrls();
+        const reg = await navigator.serviceWorker.register(swUrl, { scope: swScope });
         if (cancelled) return;
         reg.addEventListener('updatefound', () => {
           const next = reg.installing;
@@ -183,7 +282,14 @@ export function useServiceWorkerCache() {
     };
   }, [refreshCacheStatus]);
 
-  return { cacheStatus: status, refreshCacheStatus, clearOfflineCaches };
+  return {
+    cacheStatus: status,
+    refreshCacheStatus,
+    clearOfflineCaches,
+    checkForUpdates,
+    applyUpdateAndReload,
+    forceRefreshApp,
+  };
 }
 
 export function usePWAInstall() {

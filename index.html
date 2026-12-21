@@ -14,15 +14,102 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="CSDI 3D" />
-    <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
-    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
   </head>
   <body class="bg-slate-950 text-slate-100 antialiased selection:bg-sky-500/30">
     <div id="root"></div>
+    <noscript>
+      <div style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:#020617;color:#f1f5f9;font-family:sans-serif;">
+        <div style="max-width:480px;background:#0f172a;border:1px solid rgba(239,68,68,.4);border-radius:16px;padding:20px;">
+          <h2 style="margin:0 0 8px;font-size:18px;">需要啟用 JavaScript</h2>
+          <p style="margin:0;font-size:14px;color:#94a3b8;line-height:1.6;">HK CSDI 3D 檢視器依賴瀏覽器 WebGL 與 JavaScript，請啟用後重新整理頁面。</p>
+        </div>
+      </div>
+    </noscript>
+    <script>
+      (function () {
+        window.__CSDI_APP_MOUNTED = false;
+        var shown = false;
+        function escapeHtml(s) {
+          return String(s || '').replace(/[&<>"']/g, function (c) {
+            return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
+          });
+        }
+        window.__CSDI_FORCE_REFRESH__ = function () {
+          var finish = function () {
+            var sep = window.location.search ? '&' : '?';
+            var cleanUrl = window.location.pathname + window.location.search + sep + '_r=' + Date.now();
+            window.location.replace(cleanUrl);
+          };
+          var tasks = [];
+          if ('serviceWorker' in navigator) {
+            tasks.push(
+              navigator.serviceWorker.getRegistrations().then(function (regs) {
+                return Promise.all(regs.map(function (r) { return r.unregister(); }));
+              }).catch(function () {})
+            );
+          }
+          if (typeof caches !== 'undefined') {
+            tasks.push(
+              caches.keys().then(function (keys) {
+                return Promise.all(keys.map(function (k) { return caches.delete(k); }));
+              }).catch(function () {})
+            );
+          }
+          Promise.all(tasks).then(finish, finish);
+        };
+        function showBootFallback(title, detail) {
+          if (shown || window.__CSDI_APP_MOUNTED) return;
+          shown = true;
+          var root = document.getElementById('root');
+          if (!root) return;
+          root.innerHTML =
+            '<div data-testid="boot-fallback-screen" style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;background:#020617;color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;">' +
+              '<div style="width:100%;max-width:540px;background:#0f172a;border:1px solid rgba(239,68,68,.45);border-radius:16px;padding:22px;box-shadow:0 20px 50px rgba(0,0,0,.6);">' +
+                '<h1 style="margin:0 0 8px;font-size:18px;font-weight:700;color:#fecaca;">' + escapeHtml(title) + '</h1>' +
+                '<p style="margin:0 0 12px;font-size:13px;color:#cbd5e1;line-height:1.6;">頁面未能正常載入應用程式模組。若剛更新網站或切換至 GitHub Pages 子路徑，可能是舊版 Service Worker 快取或腳本路徑失敗所致。</p>' +
+                '<pre style="margin:0 0 16px;padding:12px;border-radius:10px;background:#020617;border:1px solid rgba(255,255,255,.1);color:#fda4af;font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-word;max-height:200px;overflow:auto;">' + escapeHtml(detail) + '</pre>' +
+                '<div style="display:flex;flex-wrap:wrap;gap:10px;justify-content:flex-end;">' +
+                  '<button type="button" onclick="window.location.reload()" style="min-height:40px;padding:0 14px;border-radius:10px;border:1px solid rgba(255,255,255,.15);background:#1e293b;color:#f1f5f9;font-size:13px;font-weight:600;cursor:pointer;">重新載入</button>' +
+                  '<button type="button" onclick="window.__CSDI_FORCE_REFRESH__()" style="min-height:40px;padding:0 16px;border-radius:10px;border:none;background:#0ea5e9;color:#020617;font-size:13px;font-weight:700;cursor:pointer;">強制刷新（清除快取／SW）</button>' +
+                '</div>' +
+              '</div>' +
+            '</div>';
+        }
+        window.__CSDI_SHOW_BOOT_FALLBACK__ = showBootFallback;
+        window.addEventListener('error', function (ev) {
+          if (window.__CSDI_APP_MOUNTED) return;
+          var target = ev && ev.target;
+          if (target && (target.tagName === 'SCRIPT' || target.tagName === 'LINK')) {
+            var src = target.src || target.href || '(unknown asset)';
+            showBootFallback('應用程式資源載入失敗', '無法載入資源：' + src + '\n頁面網址：' + window.location.href);
+            return;
+          }
+          var msg = (ev && ev.message) || 'Unknown startup error';
+          var stack = ev && ev.error && ev.error.stack ? '\n' + ev.error.stack : '';
+          showBootFallback('啟動時發生未預期錯誤', msg + stack);
+        }, true);
+        window.addEventListener('unhandledrejection', function (ev) {
+          if (window.__CSDI_APP_MOUNTED) return;
+          var reason = ev && ev.reason;
+          var msg = reason instanceof Error ? (reason.message + '\n' + (reason.stack || '')) : String(reason || 'Unhandled promise rejection');
+          showBootFallback('啟動非同步錯誤', msg);
+        });
+        window.setTimeout(function () {
+          if (!window.__CSDI_APP_MOUNTED) {
+            var root = document.getElementById('root');
+            if (!root || !root.firstElementChild) {
+              showBootFallback('應用程式啟動逾時', 'React 介面在 10 秒內未能掛載完成。\n目前路徑：' + window.location.href + '\n請嘗試強制刷新以清除舊快取。');
+            }
+          }
+        }, 10000);
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

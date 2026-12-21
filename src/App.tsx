@@ -299,7 +299,14 @@ export default function App() {
     [isSoftwareGl],
   );
   const isOnline = useOnlineStatus();
-  const { cacheStatus, refreshCacheStatus, clearOfflineCaches } = useServiceWorkerCache();
+  const {
+    cacheStatus,
+    refreshCacheStatus,
+    clearOfflineCaches,
+    checkForUpdates,
+    applyUpdateAndReload,
+    forceRefreshApp,
+  } = useServiceWorkerCache();
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
 
   const initialSession = useMemo(() => loadPersistedSession(), []);
@@ -1592,6 +1599,9 @@ export default function App() {
               onRefresh={refreshCacheStatus}
               onClearCaches={clearOfflineCaches}
               onClearSavedState={handleClearSavedState}
+              onCheckUpdates={checkForUpdates}
+              onApplyUpdate={applyUpdateAndReload}
+              onForceRefresh={forceRefreshApp}
             />
           </div>
         </div>
