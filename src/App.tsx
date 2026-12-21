@@ -36,7 +36,9 @@ import { generateSampleCsdiZip, type SampleTilePreset } from './utils/sampleZipG
 import { buildStandaloneSingleFileHtml } from './utils/standaloneHtmlGenerator';
 import {
   classifyRuntimeError,
+  createDiagnosticIssue,
   formatErrorLogForCopy,
+  type IssueCode,
   type TileDiagnosticIssue,
 } from './utils/tileDiagnostics';
 import {
@@ -80,6 +82,9 @@ import {
   type AxisMode,
   type LoadedModelBundle,
 } from './utils/zipSceneLoader';
+
+const ZIP_INPUT_ID = 'csdi-zip-file-input';
+const FOLDER_INPUT_ID = 'csdi-folder-file-input';
 
 type FileSystemEntryLike = {
   isFile: boolean;
@@ -336,6 +341,11 @@ export default function App() {
   const [isExtractingAny, setIsExtractingAny] = useState<boolean>(false);
   const [queuePending, setQueuePending] = useState<number>(0);
   const [copiedFatal, setCopiedFatal] = useState<boolean>(false);
+  const [pickerFeedback, setPickerFeedback] = useState<{
+    severity: 'info' | 'warning' | 'error';
+    message: string;
+    detail?: string;
+  } | null>(null);
 
   const tabSeqRef = useRef<number>(initialSession?.tabSeq ?? 2);
   const runtimeMapRef = useRef<Map<string, TabRuntime>>(new Map());
@@ -1417,6 +1427,179 @@ export default function App() {
     }
   }, [activeTab]);
 
+  const appendPickerIssue = useCallback(
+    (
+      severity: 'error' | 'warning',
+      code: IssueCode,
+      kind: 'zip' | 'folder',
+      title: string,
+      reason: string,
+      suggestion: string,
+      detail?: string,
+    ) => {
+      const issue = createDiagnosticIssue({
+        severity,
+        code,
+        tileName: kind === 'folder' ? '資料夾選擇器' : 'ZIP 檔案選擇器',
+        title,
+        reason,
+        suggestion,
+        detail,
+      });
+      const current = activeTabRef.current;
+      if (current) {
+        const rt = runtimeMapRef.current.get(current.id);
+        if (rt?.bundle) {
+          rt.bundle.issues.push(issue);
+        }
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.id === current.id ? { ...t, issues: [...t.issues, issue] } : t,
+          ),
+        );
+      }
+      setPickerFeedback({
+        severity,
+        message: `${title}：${reason}`,
+        detail: detail || suggestion,
+      });
+    },
+    [],
+  );
+
+  const validatePickerInput = useCallback(
+    (kind: 'zip' | 'folder'): HTMLInputElement | null => {
+      const input = kind === 'folder' ? folderInputRef.current : fileInputRef.current;
+      if (!input || !input.isConnected) {
+        appendPickerIssue(
+          'error',
+          'FILE_PICKER_UNAVAILABLE',
+          kind,
+          '無法開啟檔案選擇器',
+          '檔案輸入元件尚未掛載或已遺失（ref 為空）。',
+          '請重新整理頁面後再試，或直接將檔案／資料夾拖放至視窗內。',
+        );
+        return null;
+      }
+      if (input.disabled) {
+        appendPickerIssue(
+          'error',
+          'FILE_PICKER_DISABLED',
+          kind,
+          '檔案選擇器目前被停用',
+          '輸入元件目前處於 disabled 狀態，無法開啟系統揀檔視窗。',
+          '請等待目前解壓完成後再試，或重新整理頁面。',
+        );
+        return null;
+      }
+      try {
+        input.value = '';
+      } catch (err) {
+        const raw = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+        appendPickerIssue(
+          'error',
+          'FILE_PICKER_TRIGGER_FAILED',
+          kind,
+          '重設檔案選擇器失敗',
+          '瀏覽器拒絕重設檔案輸入欄。',
+          '請嘗試重新點擊按鈕或改用拖放匯入。',
+          raw,
+        );
+        return null;
+      }
+      if (kind === 'folder') {
+        const supportsDir =
+          'webkitdirectory' in input ||
+          'directory' in (input as HTMLInputElement & { directory?: unknown });
+        if (!supportsDir) {
+          appendPickerIssue(
+            'warning',
+            'FOLDER_PICKER_UNSUPPORTED',
+            kind,
+            '此瀏覽器未完整支援資料夾選擇',
+            '偵測到目前瀏覽器缺乏 webkitdirectory 支援，撳「選擇資料夾」可能無反應或變成單檔選擇。',
+            '建議於手機改選已壓縮嘅 .zip 檔，或使用 Android Chrome 桌面／最新瀏覽器。',
+          );
+          return input;
+        }
+      }
+      setPickerFeedback({
+        severity: 'info',
+        message:
+          kind === 'folder'
+            ? '已觸發資料夾選擇器，請於系統視窗揀選 CSDI 資料夾…'
+            : '已觸發 .zip 檔案選擇器，請於系統視窗揀選壓縮檔…',
+      });
+      return input;
+    },
+    [appendPickerIssue],
+  );
+
+  const handlePickerLabelClick = useCallback(
+    (kind: 'zip' | 'folder', e: { preventDefault: () => void }) => {
+      const input = validatePickerInput(kind);
+      if (!input || !input.isConnected || input.disabled) {
+        e.preventDefault();
+      }
+    },
+    [validatePickerInput],
+  );
+
+  const triggerFilePickerProgrammatic = useCallback(
+    (kind: 'zip' | 'folder') => {
+      const input = validatePickerInput(kind);
+      if (!input) return;
+      try {
+        input.click();
+      } catch (err) {
+        const raw = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+        appendPickerIssue(
+          'error',
+          'FILE_PICKER_TRIGGER_FAILED',
+          kind,
+          '無法彈出系統檔案選擇器',
+          '瀏覽器阻止或拋出了檔案選擇器觸發例外。',
+          '請改為直接點按「選擇 .zip／選擇資料夾」標籤按鈕，或使用拖放匯入。',
+          raw,
+        );
+      }
+    },
+    [appendPickerIssue, validatePickerInput],
+  );
+
+  const handlePickerKeyDown = useCallback(
+    (kind: 'zip' | 'folder', e: React.KeyboardEvent) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        triggerFilePickerProgrammatic(kind);
+      }
+    },
+    [triggerFilePickerProgrammatic],
+  );
+
+  useEffect(() => {
+    const zipEl = fileInputRef.current;
+    const folderEl = folderInputRef.current;
+    const onZipCancel = () => {
+      setPickerFeedback({
+        severity: 'info',
+        message: '已取消選擇 .zip 檔案。',
+      });
+    };
+    const onFolderCancel = () => {
+      setPickerFeedback({
+        severity: 'info',
+        message: '已取消選擇資料夾。',
+      });
+    };
+    zipEl?.addEventListener('cancel', onZipCancel);
+    folderEl?.addEventListener('cancel', onFolderCancel);
+    return () => {
+      zipEl?.removeEventListener('cancel', onZipCancel);
+      folderEl?.removeEventListener('cancel', onFolderCancel);
+    };
+  }, []);
+
   const sortedActiveTiles = useMemo(
     () => (activeTab ? sortTileGroups(activeTab.tiles, activeTab.sortMode) : []),
     [activeTab],
@@ -1666,36 +1849,77 @@ export default function App() {
         />
 
         <input
+          id={ZIP_INPUT_ID}
           ref={fileInputRef}
           type="file"
-          accept=".zip,application/zip"
-          className="hidden"
+          accept=".zip,application/zip,application/x-zip-compressed"
+          data-testid="zip-file-input"
+          aria-hidden="true"
+          tabIndex={-1}
+          className="sr-only"
+          style={{
+            position: 'fixed',
+            top: 0,
+            left: 0,
+            width: '1px',
+            height: '1px',
+            opacity: 0.001,
+            pointerEvents: 'none',
+            overflow: 'hidden',
+          }}
           onChange={(e) => {
             const file = e.target.files?.[0];
             e.target.value = '';
-            handleFilePicked(file);
+            if (file) {
+              setPickerFeedback(null);
+              handleFilePicked(file);
+            } else {
+              setPickerFeedback({
+                severity: 'warning',
+                message: '未選取任何 .zip 檔案，請再試一次。',
+              });
+            }
           }}
         />
 
         <input
+          id={FOLDER_INPUT_ID}
           ref={folderInputRef}
           type="file"
           multiple
           data-testid="folder-file-input"
+          aria-hidden="true"
+          tabIndex={-1}
           {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
-          className="hidden"
+          className="sr-only"
+          style={{
+            position: 'fixed',
+            top: 0,
+            left: 0,
+            width: '1px',
+            height: '1px',
+            opacity: 0.001,
+            pointerEvents: 'none',
+            overflow: 'hidden',
+          }}
           onChange={(e) => {
             const files = e.target.files ? Array.from(e.target.files) : [];
             e.target.value = '';
             if (files.length > 0) {
+              setPickerFeedback(null);
               handleFolderPicked(files);
+            } else {
+              setPickerFeedback({
+                severity: 'warning',
+                message: '所選資料夾內沒有檔案，或瀏覽器未回傳資料夾內容。',
+              });
             }
           }}
         />
 
         {/* Empty Tab Dropzone */}
         {activeTab?.status === 'empty' && (
-          <div className="absolute inset-0 z-10 flex items-center justify-center p-4 bg-slate-950/80">
+          <div className="absolute inset-0 z-20 flex items-center justify-center p-4 bg-slate-950/80 overflow-y-auto">
             <div
               className={`w-full max-w-lg rounded-2xl border border-dashed p-6 sm:p-8 text-center transition-colors ${
                 isDraggingOver
@@ -1707,32 +1931,66 @@ export default function App() {
                 <FileArchive className="w-6 h-6 text-sky-400" aria-hidden="true" />
               </div>
               <h1 className="text-lg sm:text-xl font-semibold text-slate-50 tracking-tight mb-2">
-                Open HK CSDI 3D Map (.zip / 資料夾)
+                開啟 HK CSDI 3D 地圖（.zip / 資料夾）
               </h1>
               <p className="text-sm text-slate-400 leading-relaxed mb-6">
-                直接開啟 CSDI .zip 壓縮檔或已解壓多層資料夾（如 11-SE-20A/11-SE-20A-1/...）。自動略過快取與垃圾檔並按 Tile 編號排序。
+                直接開啟 CSDI .zip 壓縮檔或已解壓多層資料夾（如 11-SE-20A/11-SE-20A-1/...）。自動略過快取與垃圾檔並按圖塊（Tile）編號排序。
               </p>
 
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-3 mb-6">
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-3 mb-4">
+                <label
+                  htmlFor={ZIP_INPUT_ID}
+                  role="button"
+                  tabIndex={0}
+                  onClick={(e) => handlePickerLabelClick('zip', e)}
+                  onKeyDown={(e) => handlePickerKeyDown('zip', e)}
                   data-testid="pick-zip-btn"
-                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 active:bg-sky-300 text-slate-950 text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer select-none touch-manipulation transition-colors"
                 >
                   <Upload className="w-4 h-4" aria-hidden="true" />
                   <span>選擇 .zip</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => folderInputRef.current?.click()}
+                </label>
+                <label
+                  htmlFor={FOLDER_INPUT_ID}
+                  role="button"
+                  tabIndex={0}
+                  onClick={(e) => handlePickerLabelClick('folder', e)}
+                  onKeyDown={(e) => handlePickerKeyDown('folder', e)}
                   data-testid="pick-folder-btn"
-                  className="min-h-[44px] px-5 py-2.5 rounded-xl border border-sky-500/50 bg-sky-950/40 hover:bg-sky-900/60 text-sky-100 text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl border border-sky-500/50 bg-sky-950/40 hover:bg-sky-900/60 active:bg-sky-900 text-sky-100 text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer select-none touch-manipulation transition-colors"
                 >
                   <FolderOpen className="w-4 h-4 text-sky-400" aria-hidden="true" />
                   <span>選擇資料夾</span>
-                </button>
+                </label>
               </div>
+
+              {pickerFeedback && (
+                <div
+                  data-testid="picker-feedback-banner"
+                  role="status"
+                  className={`mb-5 rounded-xl border px-3.5 py-2.5 text-left text-xs leading-relaxed ${
+                    pickerFeedback.severity === 'error'
+                      ? 'border-red-500/45 bg-red-950/50 text-red-100'
+                      : pickerFeedback.severity === 'warning'
+                        ? 'border-amber-500/45 bg-amber-950/45 text-amber-100'
+                        : 'border-sky-500/40 bg-sky-950/45 text-sky-100'
+                  }`}
+                >
+                  <div className="font-medium">{pickerFeedback.message}</div>
+                  {pickerFeedback.detail && (
+                    <div className="mt-1 text-[11px] opacity-85 break-words">{pickerFeedback.detail}</div>
+                  )}
+                  {activeTab.issues.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => updateTab(activeTab.id, { drawerOpen: true, drawerView: 'log' })}
+                      className="mt-1.5 underline text-[11px] font-semibold cursor-pointer"
+                    >
+                      查看異常／錯誤記錄 ({activeTab.issues.length})
+                    </button>
+                  )}
+                </div>
+              )}
 
               <div className="pt-4 border-t border-white/10">
                 <p className="text-xs text-slate-400 mb-3">
@@ -1761,7 +2019,7 @@ export default function App() {
 
         {/* Loading / Queued Progress Overlay */}
         {(activeTab?.status === 'loading' || activeTab?.status === 'queued') && (
-          <div className="absolute inset-0 z-10 flex items-center justify-center p-4 bg-slate-950/85">
+          <div className="absolute inset-0 z-20 flex items-center justify-center p-4 bg-slate-950/85">
             <div className="w-full max-w-md rounded-2xl border border-white/10 bg-slate-900 p-6 text-center">
               <h2 className="text-base font-semibold text-slate-100 mb-1 truncate">
                 {activeTab.title}
@@ -1801,7 +2059,7 @@ export default function App() {
 
         {/* Error Overlay */}
         {activeTab?.status === 'error' && (
-          <div className="absolute inset-0 z-20 flex items-center justify-center p-4 bg-slate-950/90">
+          <div className="absolute inset-0 z-25 flex items-center justify-center p-4 bg-slate-950/90 overflow-y-auto">
             <div
               data-testid="fatal-error-card"
               className="w-full max-w-lg rounded-2xl border border-red-500/40 bg-slate-900 p-6 text-left shadow-2xl space-y-4"
@@ -1862,17 +2120,18 @@ export default function App() {
                 >
                   返回
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (activeTab.sourceKind === 'folder') {
-                      folderInputRef.current?.click();
-                    } else {
-                      fileInputRef.current?.click();
-                    }
-                  }}
+                <label
+                  htmlFor={activeTab.sourceKind === 'folder' ? FOLDER_INPUT_ID : ZIP_INPUT_ID}
+                  role="button"
+                  tabIndex={0}
+                  onClick={(e) =>
+                    handlePickerLabelClick(activeTab.sourceKind === 'folder' ? 'folder' : 'zip', e)
+                  }
+                  onKeyDown={(e) =>
+                    handlePickerKeyDown(activeTab.sourceKind === 'folder' ? 'folder' : 'zip', e)
+                  }
                   data-testid="fatal-repick-btn"
-                  className="min-h-[42px] px-4 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-semibold cursor-pointer"
+                  className="min-h-[42px] px-4 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-semibold flex items-center justify-center cursor-pointer select-none touch-manipulation"
                 >
                   {activeTab.fatalIssue?.code === 'FILE_PERMISSION_LOST' ||
                   activeTab.fatalIssue?.code === 'FILE_READ_ERROR'
@@ -1880,7 +2139,7 @@ export default function App() {
                     : activeTab.sourceKind === 'folder'
                       ? '選擇其他資料夾'
                       : '選擇其他 .zip'}
-                </button>
+                </label>
               </div>
             </div>
           </div>
@@ -1888,7 +2147,7 @@ export default function App() {
 
         {/* Restored Session Bookmark Card (Re-authorize local file/folder without bloating IndexedDB) */}
         {activeTab?.status === 'restored' && (
-          <div className="absolute inset-0 z-10 flex items-center justify-center p-4 bg-slate-950/88">
+          <div className="absolute inset-0 z-20 flex items-center justify-center p-4 bg-slate-950/88 overflow-y-auto">
             <div
               data-testid="restored-tab-card"
               className="w-full max-w-lg rounded-2xl border border-sky-500/40 bg-slate-900 p-6 text-left shadow-2xl space-y-4"
@@ -1981,27 +2240,30 @@ export default function App() {
                     查看上次記錄
                   </button>
                 )}
-                <button
-                  type="button"
+                <label
+                  htmlFor={activeTab.sourceKind === 'folder' ? FOLDER_INPUT_ID : ZIP_INPUT_ID}
+                  role="button"
+                  tabIndex={0}
                   data-testid="reauthorize-source-btn"
-                  onClick={() => {
-                    if (activeTab.sourceKind === 'folder') {
-                      folderInputRef.current?.click();
-                    } else {
-                      fileInputRef.current?.click();
-                    }
-                  }}
-                  className="min-h-[42px] px-4 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-semibold cursor-pointer"
+                  onClick={(e) =>
+                    handlePickerLabelClick(activeTab.sourceKind === 'folder' ? 'folder' : 'zip', e)
+                  }
+                  onKeyDown={(e) =>
+                    handlePickerKeyDown(activeTab.sourceKind === 'folder' ? 'folder' : 'zip', e)
+                  }
+                  className="min-h-[42px] px-4 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-semibold flex items-center justify-center cursor-pointer select-none touch-manipulation"
                 >
                   重新授權／掛載本機檔案
-                </button>
+                </label>
               </div>
             </div>
           </div>
         )}
 
         {/* Per-Tab Sorted Tile List & Error Log Drawer */}
-        {(activeTab?.status === 'ready' || activeTab?.status === 'restored') && (
+        {(activeTab?.status === 'ready' ||
+          activeTab?.status === 'restored' ||
+          Boolean(activeTab && activeTab.issues.length > 0 && activeTab.drawerOpen)) && (
           <TileDrawer
             open={activeTab.drawerOpen}
             activeView={activeTab.drawerView}

@@ -244,22 +244,38 @@ export function useServiceWorkerCache() {
   useEffect(() => {
     if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
     if (window.location.protocol !== 'http:' && window.location.protocol !== 'https:') return;
+    if (!window.isSecureContext) {
+      setStatus({
+        ...DEFAULT_CACHE_STATUS,
+        error: '目前非 HTTPS 安全連線環境，瀏覽器已停用 Service Worker',
+      });
+      return;
+    }
 
     let cancelled = false;
+    const watchWorker = (worker: ServiceWorker | null | undefined) => {
+      if (!worker) return;
+      worker.addEventListener('statechange', () => {
+        if (!cancelled && (worker.state === 'installed' || worker.state === 'activated')) {
+          void refreshCacheStatus();
+        }
+      });
+    };
+
     const register = async () => {
       try {
         const { swUrl, swScope } = resolveSwUrls();
         const reg = await navigator.serviceWorker.register(swUrl, { scope: swScope });
         if (cancelled) return;
+        watchWorker(reg.installing);
+        watchWorker(reg.waiting);
         reg.addEventListener('updatefound', () => {
-          const next = reg.installing;
-          next?.addEventListener('statechange', () => {
-            if (!cancelled && (next.state === 'installed' || next.state === 'activated')) {
-              void refreshCacheStatus();
-            }
-          });
+          watchWorker(reg.installing);
         });
         await refreshCacheStatus();
+        void navigator.serviceWorker.ready.then(() => {
+          if (!cancelled) void refreshCacheStatus();
+        });
       } catch (err) {
         if (!cancelled) {
           setStatus({

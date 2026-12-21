@@ -771,6 +771,17 @@ test('sessionPersistence persists lightweight metadata only, enforces caps, hand
   assert.ok(workflow.includes('upload-pages-artifact'));
   assert.ok(workflow.includes('deploy-pages'));
 
+  const appTsx = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.ok(appTsx.includes('FILE_PICKER_UNAVAILABLE'));
+  assert.ok(appTsx.includes('FILE_PICKER_DISABLED'));
+  assert.ok(appTsx.includes('htmlFor={ZIP_INPUT_ID}'));
+  assert.ok(appTsx.includes('htmlFor={FOLDER_INPUT_ID}'));
+  assert.ok(!appTsx.includes('依平鋪'));
+
+  const indexHtml = fs.readFileSync('index.html', 'utf8');
+  assert.ok(indexHtml.includes('lang="zh-Hant-HK"'));
+  assert.ok(indexHtml.includes('notranslate'));
+
   const html = buildStandaloneSingleFileHtml();
   assert.ok(html.includes('csdi_3d_viewer_session_v1'));
   assert.ok(html.includes('./sw.js'));
@@ -779,5 +790,9 @@ test('sessionPersistence persists lightweight metadata only, enforces caps, hand
   assert.ok(html.includes('清除已存狀態'));
   assert.ok(html.includes('重新授權／掛載本機檔案'));
   assert.ok(html.includes('cdn-error-banner'));
+  assert.ok(html.includes('for="zip-file-input"'));
+  assert.ok(html.includes('for="folder-file-input"'));
+  assert.ok(html.includes('FILE_PICKER_UNAVAILABLE'));
+  assert.ok(html.includes('lang="zh-Hant-HK"'));
 });
 

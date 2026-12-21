@@ -5,6 +5,10 @@ export type IssueSeverity = 'error' | 'warning' | 'info';
 export type IssueCode =
   | 'FILE_PERMISSION_LOST'
   | 'FILE_READ_ERROR'
+  | 'FILE_PICKER_UNAVAILABLE'
+  | 'FILE_PICKER_DISABLED'
+  | 'FILE_PICKER_TRIGGER_FAILED'
+  | 'FOLDER_PICKER_UNSUPPORTED'
   | 'MISSING_MTL'
   | 'MISSING_TEXTURE'
   | 'ID_PARSE_FALLBACK'

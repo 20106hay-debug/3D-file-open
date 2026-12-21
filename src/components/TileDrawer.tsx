@@ -281,7 +281,7 @@ export function TileDrawer({
             <div className="flex items-center gap-2">
               <ArrowUpDown className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
               <label htmlFor="tile-sort-select" className="text-xs text-slate-400 shrink-0">
-                排序
+                排序方式
               </label>
               <select
                 id="tile-sort-select"
