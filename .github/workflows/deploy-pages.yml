@@ -39,11 +39,16 @@ jobs:
           VITE_BASE_PATH: /3D-file-open/
         run: npm run build
 
-      - name: Ensure SPA & subpath static files exist
+      - name: Verify compiled dist/ output (no uncompiled /src/main.tsx)
         run: |
           test -f dist/index.html
           test -f dist/manifest.webmanifest
           test -f dist/sw.js
+          if grep -q '/src/main\.tsx' dist/index.html; then
+            echo "ERROR: dist/index.html still references uncompiled /src/main.tsx!"
+            exit 1
+          fi
+          grep -q '/3D-file-open/assets/' dist/index.html
           touch dist/.nojekyll
 
       - name: Configure GitHub Pages

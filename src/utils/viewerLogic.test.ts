@@ -748,10 +748,15 @@ test('sessionPersistence persists lightweight metadata only, enforces caps, hand
   assert.ok(swSrc.includes('self.registration.scope'));
   assert.ok(swSrc.includes('isCacheableHtmlResponse'));
   assert.ok(swSrc.includes('isCacheableAssetResponse'));
+  assert.ok(swSrc.includes("text.includes('/src/main.tsx')"));
+  assert.ok(swSrc.includes('stripCacheBustKey'));
   assert.ok(swSrc.includes('FORCE_REFRESH'));
   assert.ok(swSrc.includes('GET_CACHE_STATUS'));
   assert.ok(swSrc.includes('CLEAR_CACHES'));
   assert.ok(swSrc.includes('csdi-3d-viewer.html'));
+
+  const viteCfg = fs.readFileSync('vite.config.ts', 'utf8');
+  assert.ok(viteCfg.includes('/3D-file-open/'));
 
   const manifest = JSON.parse(fs.readFileSync('public/manifest.webmanifest', 'utf8'));
   assert.equal(manifest.id, './');
@@ -765,9 +770,14 @@ test('sessionPersistence persists lightweight metadata only, enforces caps, hand
   assert.ok(mainTsx.includes('AppErrorBoundary'));
   assert.ok(mainTsx.includes('unhandledrejection'));
   assert.ok(mainTsx.includes('forceClearAndReload'));
+  assert.ok(mainTsx.includes("searchParams.set('_r'"));
+
+  const pwaHook = fs.readFileSync('src/hooks/usePwaStatus.ts', 'utf8');
+  assert.ok(pwaHook.includes("searchParams.set('_r'"));
 
   const workflow = fs.readFileSync('.github/workflows/deploy-pages.yml', 'utf8');
   assert.ok(workflow.includes('/3D-file-open/'));
+  assert.ok(workflow.includes('/src/main'));
   assert.ok(workflow.includes('upload-pages-artifact'));
   assert.ok(workflow.includes('deploy-pages'));
 
@@ -781,6 +791,7 @@ test('sessionPersistence persists lightweight metadata only, enforces caps, hand
   const indexHtml = fs.readFileSync('index.html', 'utf8');
   assert.ok(indexHtml.includes('lang="zh-Hant-HK"'));
   assert.ok(indexHtml.includes('notranslate'));
+  assert.ok(indexHtml.includes("searchParams.set('_r'"));
 
   const html = buildStandaloneSingleFileHtml();
   assert.ok(html.includes('csdi_3d_viewer_session_v1'));

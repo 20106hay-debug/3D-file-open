@@ -235,10 +235,9 @@ export function useServiceWorkerCache() {
     } catch {
       // Proceed to reload regardless
     }
-    const sep = window.location.search ? '&' : '?';
-    window.location.replace(
-      `${window.location.pathname}${window.location.search}${sep}_r=${Date.now()}`,
-    );
+    const nextUrl = new URL(window.location.href);
+    nextUrl.searchParams.set('_r', String(Date.now()));
+    window.location.replace(nextUrl.toString());
   }, []);
 
   useEffect(() => {

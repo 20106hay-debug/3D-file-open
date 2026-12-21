@@ -43,9 +43,15 @@
         }
         window.__CSDI_FORCE_REFRESH__ = function () {
           var finish = function () {
-            var sep = window.location.search ? '&' : '?';
-            var cleanUrl = window.location.pathname + window.location.search + sep + '_r=' + Date.now();
-            window.location.replace(cleanUrl);
+            try {
+              var nextUrl = new URL(window.location.href);
+              nextUrl.searchParams.set('_r', String(Date.now()));
+              window.location.replace(nextUrl.toString());
+            } catch (e) {
+              var stripped = window.location.href.replace(/([?&])_r=[^&]*/g, '$1').replace(/[?&]+$/, '');
+              var sep = stripped.indexOf('?') !== -1 ? '&' : '?';
+              window.location.replace(stripped + sep + '_r=' + Date.now());
+            }
           };
           var tasks = [];
           if ('serviceWorker' in navigator) {

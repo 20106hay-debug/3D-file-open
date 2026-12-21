@@ -6,7 +6,7 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(({command}) => {
   return {
-    base: command === 'serve' ? '/' : (process.env.VITE_BASE_PATH || './'),
+    base: command === 'serve' ? '/' : (process.env.VITE_BASE_PATH || '/3D-file-open/'),
     plugins: [
       react(),
       tailwindcss(),
