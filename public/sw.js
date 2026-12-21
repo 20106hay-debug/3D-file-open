@@ -7,7 +7,7 @@
  * - Supports SKIP_WAITING, FORCE_REFRESH, GET_CACHE_STATUS, and CLEAR_CACHES messages.
  */
 
-const CACHE_VERSION = 'csdi-3d-v3';
+const CACHE_VERSION = 'csdi-3d-v4';
 const SHELL_CACHE = `${CACHE_VERSION}-shell`;
 const RUNTIME_CACHE = `${CACHE_VERSION}-runtime`;
 
@@ -106,15 +106,20 @@ async function isCacheableHtmlResponse(res) {
   try {
     const text = await res.clone().text();
     if (!text || text.trim().length < 60) return false;
-    // Never cache uncompiled source HTML referencing /src/main.tsx
-    if (text.includes('/src/main.tsx')) {
+    // Never cache uncompiled source HTML referencing /src/main.tsx or Vite dev hooks
+    if (
+      text.includes('/src/main.tsx') ||
+      /<script[^>]+src=["']\/src\//i.test(text) ||
+      text.includes('@vite/client')
+    ) {
       return false;
     }
-    const hasAppMarker =
-      text.includes('id="root"') ||
-      text.includes("id='root'") ||
-      text.includes('HK CSDI 3D');
-    return hasAppMarker;
+    const hasRootContainer = text.includes('id="root"') || text.includes("id='root'");
+    if (hasRootContainer) {
+      // Main SPA shell must reference compiled Vite assets bundle
+      return text.includes('/assets/');
+    }
+    return text.includes('HK CSDI 3D');
   } catch {
     return false;
   }
@@ -137,6 +142,20 @@ function isCacheableAssetResponse(requestUrl, res, isCdn) {
   return true;
 }
 
+async function getValidCachedHtml(cache, candidates) {
+  for (const key of candidates) {
+    if (!key) continue;
+    const matched = await cache.match(key);
+    if (!matched) continue;
+    if (await isCacheableHtmlResponse(matched)) {
+      return matched;
+    }
+    // Purge stale/uncompiled HTML from cache immediately
+    await cache.delete(key).catch(() => {});
+  }
+  return null;
+}
+
 async function networkFirstHtml(request, fallbackRelativePath) {
   const { scopeHref } = getScopeInfo();
   const fallbackUrl = fallbackRelativePath ? new URL(fallbackRelativePath, scopeHref).href : null;
@@ -144,7 +163,13 @@ async function networkFirstHtml(request, fallbackRelativePath) {
   const cache = await caches.open(SHELL_CACHE);
 
   try {
-    const response = await fetch(request);
+    let fetchReq;
+    try {
+      fetchReq = new Request(request.url, { cache: 'no-store', credentials: 'same-origin' });
+    } catch {
+      fetchReq = request;
+    }
+    const response = await fetch(fetchReq);
     if (await isCacheableHtmlResponse(response)) {
       cache.put(canonicalUrl, response.clone()).catch(() => {});
       if (fallbackUrl) {
@@ -153,17 +178,14 @@ async function networkFirstHtml(request, fallbackRelativePath) {
       return response;
     }
 
-    // Server returned an error (e.g. 404/500) or uncompiled HTML: do NOT cache it.
+    // Server returned an error (e.g. 404/500) or uncompiled HTML: do NOT cache and do NOT fall back to invalid HTML.
     return response;
   } catch {
-    const cached = (await caches.match(canonicalUrl)) || (await caches.match(request));
-    if (cached) return cached;
-    if (fallbackUrl) {
-      const shell = await caches.match(fallbackUrl);
-      if (shell) return shell;
-    }
+    const validCached = await getValidCachedHtml(cache, [canonicalUrl, request, fallbackUrl]);
+    if (validCached) return validCached;
+
     return new Response(
-      '<!doctype html><meta charset="utf-8"><title>Offline</title><body style="background:#020617;color:#e2e8f0;font-family:sans-serif;padding:24px;"><h2>離線模式（暫無快取頁面）</h2><p>請連線一次後再離線開啟本程式。</p></body>',
+      '<!doctype html><meta charset="utf-8"><title>Offline</title><body style="background:#020617;color:#e2e8f0;font-family:sans-serif;padding:24px;"><h2>離線模式（暫無有效快取頁面）</h2><p>請連線一次以取得最新已編譯程式後，再離線開啟。</p></body>',
       {
         status: 503,
         headers: { 'Content-Type': 'text/html; charset=utf-8' },

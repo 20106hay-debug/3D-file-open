@@ -94,7 +94,11 @@
           var target = ev && ev.target;
           if (target && (target.tagName === 'SCRIPT' || target.tagName === 'LINK')) {
             var src = target.src || target.href || '(unknown asset)';
-            showBootFallback('應用程式資源載入失敗', '無法載入資源：' + src + '\n頁面網址：' + window.location.href);
+            var isUncompiledEntry = /\/src\/[^/]+\.tsx?(?:$|\?)/i.test(src);
+            var extraHint = isUncompiledEntry
+              ? '\n提示：偵測到瀏覽器正載入未編譯嘅原始 HTML 入口。請確認 GitHub 倉庫 Settings → Pages → Source 已切換為「GitHub Actions」（而非 Deploy from a branch），並點擊下方「強制刷新」清除舊快取。'
+              : '';
+            showBootFallback('應用程式資源載入失敗', '無法載入資源：' + src + '\n頁面網址：' + window.location.href + extraHint);
             return;
           }
           var msg = (ev && ev.message) || 'Unknown startup error';

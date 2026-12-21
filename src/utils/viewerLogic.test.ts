@@ -744,9 +744,12 @@ test('sessionPersistence persists lightweight metadata only, enforces caps, hand
 
   // 6. PWA artifacts, subpath compatibility, safe SW HTML caching, ErrorBoundary & deploy workflow
   const swSrc = fs.readFileSync('public/sw.js', 'utf8');
+  assert.ok(swSrc.includes("CACHE_VERSION = 'csdi-3d-v4'"));
   assert.ok(swSrc.includes('PRECACHE_URLS'));
   assert.ok(swSrc.includes('self.registration.scope'));
   assert.ok(swSrc.includes('isCacheableHtmlResponse'));
+  assert.ok(swSrc.includes('getValidCachedHtml'));
+  assert.ok(swSrc.includes("cache: 'no-store'"));
   assert.ok(swSrc.includes('isCacheableAssetResponse'));
   assert.ok(swSrc.includes("text.includes('/src/main.tsx')"));
   assert.ok(swSrc.includes('stripCacheBustKey'));
@@ -757,6 +760,7 @@ test('sessionPersistence persists lightweight metadata only, enforces caps, hand
 
   const viteCfg = fs.readFileSync('vite.config.ts', 'utf8');
   assert.ok(viteCfg.includes('/3D-file-open/'));
+  assert.ok(!viteCfg.includes('VITE_BASE_PATH'));
 
   const manifest = JSON.parse(fs.readFileSync('public/manifest.webmanifest', 'utf8'));
   assert.equal(manifest.id, './');
@@ -774,10 +778,13 @@ test('sessionPersistence persists lightweight metadata only, enforces caps, hand
 
   const pwaHook = fs.readFileSync('src/hooks/usePwaStatus.ts', 'utf8');
   assert.ok(pwaHook.includes("searchParams.set('_r'"));
+  assert.ok(pwaHook.includes("updateViaCache: 'none'"));
 
   const workflow = fs.readFileSync('.github/workflows/deploy-pages.yml', 'utf8');
   assert.ok(workflow.includes('/3D-file-open/'));
   assert.ok(workflow.includes('/src/main'));
+  assert.ok(workflow.includes('public/index.html'));
+  assert.ok(workflow.includes('dist/src/main.tsx'));
   assert.ok(workflow.includes('upload-pages-artifact'));
   assert.ok(workflow.includes('deploy-pages'));
 

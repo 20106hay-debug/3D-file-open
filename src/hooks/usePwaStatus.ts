@@ -264,8 +264,12 @@ export function useServiceWorkerCache() {
     const register = async () => {
       try {
         const { swUrl, swScope } = resolveSwUrls();
-        const reg = await navigator.serviceWorker.register(swUrl, { scope: swScope });
+        const reg = await navigator.serviceWorker.register(swUrl, {
+          scope: swScope,
+          updateViaCache: 'none',
+        });
         if (cancelled) return;
+        void reg.update().catch(() => {});
         watchWorker(reg.installing);
         watchWorker(reg.waiting);
         reg.addEventListener('updatefound', () => {
