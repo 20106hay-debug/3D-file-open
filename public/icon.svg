@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" rx="96" fill="#0f172a"/>
+  <rect x="24" y="24" width="464" height="464" rx="76" fill="none" stroke="#1e293b" stroke-width="8"/>
+  <!-- Isometric 3D Map Tile Cube -->
+  <g transform="translate(256 264)">
+    <!-- Subtle ground grid shadow -->
+    <polygon points="0,126 -148,54 0,-18 148,54" fill="#020617" opacity="0.65"/>
+    <!-- Left face -->
+    <polygon points="-122,-42 0,20 0,136 -122,74" fill="#0284c7"/>
+    <!-- Right face -->
+    <polygon points="122,-42 0,20 0,136 122,74" fill="#0369a1"/>
+    <!-- Top face -->
+    <polygon points="0,-104 122,-42 0,20 -122,-42" fill="#38bdf8"/>
+    <!-- Inner extruded Hong Kong tower block -->
+    <polygon points="0,-142 54,-114 0,-86 -54,-114" fill="#e0f2fe"/>
+    <polygon points="-54,-114 0,-86 0,-18 -54,-46" fill="#7dd3fc"/>
+    <polygon points="54,-114 0,-86 0,-18 54,-46" fill="#0ea5e9"/>
+    <!-- Tile edge highlights -->
+    <polyline points="-122,-42 0,20 122,-42" fill="none" stroke="#bae6fd" stroke-width="5" stroke-linejoin="round"/>
+    <line x1="0" y1="20" x2="0" y2="136" stroke="#bae6fd" stroke-width="5"/>
+  </g>
+</svg>

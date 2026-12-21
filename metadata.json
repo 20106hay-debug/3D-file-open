@@ -1,0 +1,6 @@
+{
+  "name": "HK CSDI 3D Map ZIP Viewer",
+  "description": "Mobile-optimized local multi-tab 3D OBJ/MTL/ZIP map viewer for Hong Kong CSDI Tile-based models with adaptive performance throttling.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

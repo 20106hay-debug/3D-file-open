@@ -1,0 +1,1173 @@
+import * as THREE from 'three';
+import JSZip from 'jszip';
+import { MTLLoader } from 'three/examples/jsm/loaders/MTLLoader.js';
+import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
+import { normalizeMtlTexturePaths, TextureUrlRegistry } from './mtlPathResolver';
+import { computeAlignmentPlan, estimateMemoryBytes, type TextureDimension } from './sceneMath';
+import {
+  extractReferencedTexturesFromMtl,
+  groupArchiveEntriesByTile,
+  type ArchiveEntryMeta,
+  type GroupedArchiveResult,
+  type TileGroup,
+} from './tileGrouping';
+import {
+  ZipStageError,
+  classifyRuntimeError,
+  createDiagnosticIssue,
+  detectArchiveDiagnostics,
+  isFilePermissionError,
+  type TileDiagnosticIssue,
+} from './tileDiagnostics';
+import type { ThrottleConfig } from './deviceProfiler';
+import {
+  filterFolderFiles,
+  isJunkAssetPath,
+  isSupportedAssetPath,
+  type ArchiveDataSource,
+  type FilteredFolderFile,
+} from './archiveSource';
+import {
+  TimeSliceYielder,
+  buildFlatAssetMaps,
+  countUniqueObjFolders,
+  indexEntriesInWorker,
+  preprocessObjText,
+  scanObjQuickStats,
+  scanObjQuickStatsFromStream,
+  type FlatAssetMaps,
+  type ObjQuickStats,
+} from './fastPipeline';
+import { getBaseName, normalizeZipPath } from './mtlPathResolver';
+
+export type AxisMode = 'z-up' | 'y-up';
+
+export interface LoadProgressUpdate {
+  percent: number;
+  step: string;
+}
+
+export interface LoadedTileAsset {
+  tileId: string;
+  object: THREE.Object3D;
+  registry: TextureUrlRegistry;
+  vertexCount: number;
+  triangleCount: number;
+  textureCount: number;
+  estimatedMemoryBytes: number;
+  rawBounds: THREE.Box3;
+  issues: TileDiagnosticIssue[];
+}
+
+export interface LoadedModelBundle {
+  rootGroup: THREE.Group;
+  modelObject: THREE.Object3D;
+  source: ArchiveDataSource;
+  zip: JSZip | null;
+  grouped: GroupedArchiveResult;
+  assetMaps: FlatAssetMaps;
+  quickStatsByTileId: Map<string, ObjQuickStats>;
+  usedWorker: boolean;
+  skippedJunkCount: number;
+  loadedTiles: Map<string, LoadedTileAsset>;
+  failedTileIds: Set<string>;
+  issues: TileDiagnosticIssue[];
+  sharedOrigin: THREE.Vector3 | null;
+  sharedMinElev: number | null;
+  vertexCount: number;
+  triangleCount: number;
+  textureCount: number;
+  estimatedMemoryBytes: number;
+  alignmentDistance: number;
+  recommendedNear: number;
+  recommendedFar: number;
+}
+
+const sharedYielder = new TimeSliceYielder();
+
+function yieldMainThread(pauseMs: number): Promise<void> {
+  return sharedYielder.maybeYield(0, pauseMs).then(() => undefined);
+}
+
+function mimeTypeForPath(path: string): string {
+  const lower = path.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.bmp')) return 'image/bmp';
+  return 'image/jpeg';
+}
+
+function getZipEntryUncompressedSize(entry: JSZip.JSZipObject): number {
+  const internal = entry as JSZip.JSZipObject & {
+    _data?: { uncompressedSize?: number; compressedSize?: number };
+  };
+  if (typeof internal._data?.uncompressedSize === 'number' && internal._data.uncompressedSize >= 0) {
+    return internal._data.uncompressedSize;
+  }
+  if (typeof internal._data?.compressedSize === 'number' && internal._data.compressedSize >= 0) {
+    return internal._data.compressedSize;
+  }
+  return 0;
+}
+
+async function maybeDownscaleBlob(
+  blob: Blob,
+  maxSize: number,
+  mimeType: string,
+): Promise<{ blob: Blob; width: number; height: number }> {
+  if (typeof createImageBitmap !== 'function') {
+    return { blob, width: 512, height: 512 };
+  }
+
+  const bitmap = await createImageBitmap(blob);
+  const origW = bitmap.width;
+  const origH = bitmap.height;
+
+  if (origW <= maxSize && origH <= maxSize) {
+    bitmap.close();
+    return { blob, width: origW, height: origH };
+  }
+
+  const scale = maxSize / Math.max(origW, origH);
+  const targetW = Math.max(1, Math.round(origW * scale));
+  const targetH = Math.max(1, Math.round(origH * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = targetW;
+  canvas.height = targetH;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+  }
+  bitmap.close();
+
+  const resizedBlob = await new Promise<Blob>((resolve) => {
+    canvas.toBlob(
+      (out) => resolve(out || blob),
+      mimeType === 'image/png' ? 'image/png' : 'image/jpeg',
+      0.88,
+    );
+  });
+
+  return { blob: resizedBlob, width: targetW, height: targetH };
+}
+
+/**
+ * Strict single-concurrency queue so multiple tabs never unzip/parse simultaneously
+ * and crash mobile browser memory.
+ */
+export class ZipConcurrencyQueue {
+  private chain: Promise<void> = Promise.resolve();
+  private pendingCount = 0;
+
+  enqueue<T>(task: () => Promise<T>): Promise<T> {
+    this.pendingCount += 1;
+    const run = this.chain.then(
+      () => task(),
+      () => task(),
+    );
+    this.chain = run.then(
+      () => {
+        this.pendingCount = Math.max(0, this.pendingCount - 1);
+      },
+      () => {
+        this.pendingCount = Math.max(0, this.pendingCount - 1);
+      },
+    );
+    return run;
+  }
+
+  getPendingCount(): number {
+    return this.pendingCount;
+  }
+}
+
+export function recalcBundleTotals(bundle: LoadedModelBundle): void {
+  let vertexCount = 0;
+  let triangleCount = 0;
+  let textureCount = 0;
+  let estimatedMemoryBytes = 0;
+  for (const tile of bundle.loadedTiles.values()) {
+    vertexCount += tile.vertexCount;
+    triangleCount += tile.triangleCount;
+    textureCount += tile.textureCount;
+    estimatedMemoryBytes += tile.estimatedMemoryBytes;
+  }
+  bundle.vertexCount = vertexCount;
+  bundle.triangleCount = triangleCount;
+  bundle.textureCount = textureCount;
+  bundle.estimatedMemoryBytes = estimatedMemoryBytes;
+}
+
+export function applyAxisOrientationAndCenter(
+  rootGroup: THREE.Group,
+  modelObject: THREE.Object3D,
+  axisMode: AxisMode,
+): { distance: number; near: number; far: number } {
+  modelObject.position.set(0, 0, 0);
+  modelObject.rotation.set(0, 0, 0);
+  modelObject.updateMatrixWorld(true);
+
+  if (axisMode === 'z-up') {
+    // Rotate -90 deg around X so architectural +Z becomes Three.js +Y
+    modelObject.rotation.x = -Math.PI / 2;
+  }
+  modelObject.updateMatrixWorld(true);
+
+  const box = new THREE.Box3().setFromObject(modelObject);
+  if (box.isEmpty()) {
+    return { distance: 180, near: 0.5, far: 100000 };
+  }
+
+  const center = box.getCenter(new THREE.Vector3());
+  // Center horizontally at (0, 0) and rest bottom slightly above/at Y=0
+  modelObject.position.set(-center.x, -box.min.y, -center.z);
+  rootGroup.updateMatrixWorld(true);
+
+  const centeredBox = new THREE.Box3().setFromObject(rootGroup);
+  const plan = computeAlignmentPlan(centeredBox.min, centeredBox.max, 45);
+  return {
+    distance: plan.recommendedCameraDistance,
+    near: plan.recommendedNear,
+    far: plan.recommendedFar,
+  };
+}
+
+function disposeObject3D(obj: THREE.Object3D): void {
+  const disposedGeometries = new Set<THREE.BufferGeometry>();
+  const disposedMaterials = new Set<THREE.Material>();
+  const disposedTextures = new Set<THREE.Texture>();
+
+  const textureProps = [
+    'map',
+    'normalMap',
+    'roughnessMap',
+    'metalnessMap',
+    'aoMap',
+    'emissiveMap',
+    'bumpMap',
+    'alphaMap',
+    'specularMap',
+    'lightMap',
+    'displacementMap',
+  ] as const;
+
+  obj.traverse((child) => {
+    const mesh = child as THREE.Mesh;
+    if (mesh.geometry && !disposedGeometries.has(mesh.geometry)) {
+      disposedGeometries.add(mesh.geometry);
+      mesh.geometry.dispose();
+    }
+    if (mesh.material) {
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const mat of mats) {
+        if (!mat || disposedMaterials.has(mat)) continue;
+        disposedMaterials.add(mat);
+        const matRecord = mat as unknown as Record<string, unknown>;
+        for (const prop of textureProps) {
+          const tex = matRecord[prop];
+          if (tex instanceof THREE.Texture && !disposedTextures.has(tex)) {
+            disposedTextures.add(tex);
+            tex.dispose();
+          }
+        }
+        mat.dispose();
+      }
+    }
+  });
+}
+
+export function disposeLoadedTile(bundle: LoadedModelBundle, tileId: string): boolean {
+  const asset = bundle.loadedTiles.get(tileId);
+  if (!asset) return false;
+  bundle.modelObject.remove(asset.object);
+  disposeObject3D(asset.object);
+  asset.registry.revokeAll();
+  bundle.loadedTiles.delete(tileId);
+  recalcBundleTotals(bundle);
+  return true;
+}
+
+export function disposeModelBundle(bundle: LoadedModelBundle | null | undefined): void {
+  if (!bundle) return;
+  for (const tileId of Array.from(bundle.loadedTiles.keys())) {
+    disposeLoadedTile(bundle, tileId);
+  }
+  bundle.rootGroup.clear();
+  bundle.modelObject.clear();
+}
+
+export function getTileWorldBounds(bundle: LoadedModelBundle, tileId: string): THREE.Box3 | null {
+  const asset = bundle.loadedTiles.get(tileId);
+  if (!asset) return null;
+  bundle.rootGroup.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(asset.object);
+  return box.isEmpty() ? null : box;
+}
+
+const CHUNK_READ_SIZE = 4 * 1024 * 1024; // 4 MB chunks for Android content:// fallback
+
+function readWithFileReader(file: Blob): Promise<ArrayBuffer> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(reader.result);
+      } else {
+        reject(new Error('FileReader did not return an ArrayBuffer.'));
+      }
+    };
+    reader.onerror = () => {
+      reject(reader.error || new Error('FileReader failed to read file.'));
+    };
+    reader.onabort = () => {
+      reject(new DOMException('File reading aborted', 'AbortError'));
+    };
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+/**
+ * Reads a local File into an ArrayBuffer using stream-first layered fallbacks for Android Chrome / Kiwi Browser:
+ * 1) file.stream() (zero redundant full-string copy, pre-allocated Uint8Array when size is known)
+ * 2) chunked file.slice().arrayBuffer() (4 MB chunks)
+ * 3) file.arrayBuffer()
+ * 4) FileReader.readAsArrayBuffer(file)
+ *
+ * Throws ZipStageError('file-read', originalError, attempts) so permission/read errors are
+ * never misclassified as CORRUPT_ZIP.
+ */
+export async function readLocalFileBytesWithFallback(
+  file: Pick<File, 'name' | 'size' | 'slice' | 'arrayBuffer'> & { stream?: () => ReadableStream<Uint8Array> },
+  onProgress?: (update: LoadProgressUpdate) => void,
+  signal?: AbortSignal,
+  fileReaderFn: (blob: Blob) => Promise<ArrayBuffer> = readWithFileReader,
+): Promise<ArrayBuffer> {
+  const attempts: string[] = [];
+  let permissionErr: unknown = null;
+  let lastErr: unknown = null;
+
+  const rememberError = (label: string, err: unknown) => {
+    attempts.push(`${label} 失敗`);
+    lastErr = err;
+    if (!permissionErr && isFilePermissionError(err)) {
+      permissionErr = err;
+    }
+  };
+
+  if (file.size === 0) {
+    throw new ZipStageError('file-read', new Error('Selected file is empty (0 bytes).'), ['size=0']);
+  }
+
+  // Attempt 1: Streaming read via file.stream() (minimal extra copies)
+  if (typeof file.stream === 'function') {
+    try {
+      const reader = file.stream().getReader();
+      try {
+        const knownSize = file.size > 0 ? file.size : 0;
+        let out = knownSize > 0 ? new Uint8Array(knownSize) : null;
+        let offset = 0;
+        const extraChunks: Uint8Array[] = [];
+        let lastReport = 0;
+
+        while (true) {
+          if (signal?.aborted) {
+            await reader.cancel().catch(() => {});
+            throw new DOMException('Loading cancelled', 'AbortError');
+          }
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+
+          if (out && offset + value.byteLength <= out.byteLength) {
+            out.set(value, offset);
+            offset += value.byteLength;
+          } else {
+            if (out) {
+              extraChunks.push(out.subarray(0, offset));
+              out = null;
+            }
+            extraChunks.push(value);
+            offset += value.byteLength;
+          }
+
+          if (onProgress && knownSize > 0) {
+            const pct = Math.min(100, Math.round((offset / knownSize) * 100));
+            if (pct - lastReport >= 5 || pct === 100) {
+              lastReport = pct;
+              onProgress({
+                percent: 5 + Math.round((pct / 100) * 8),
+                step: `Streaming file (${pct}%)`,
+              });
+            }
+          }
+        }
+
+        if (out) {
+          return offset === out.byteLength ? out.buffer : out.buffer.slice(0, offset);
+        }
+        const merged = new Uint8Array(offset);
+        let pos = 0;
+        for (let i = 0; i < extraChunks.length; i++) {
+          merged.set(extraChunks[i], pos);
+          pos += extraChunks[i].byteLength;
+        }
+        return merged.buffer;
+      } finally {
+        reader.releaseLock();
+      }
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') throw err;
+      rememberError('file.stream()', err);
+    }
+  }
+
+  // Attempt 2: Chunked file.slice().arrayBuffer()
+  if (typeof file.slice === 'function') {
+    try {
+      const merged = new Uint8Array(file.size);
+      let offset = 0;
+      while (offset < file.size) {
+        if (signal?.aborted) {
+          throw new DOMException('Loading cancelled', 'AbortError');
+        }
+        const end = Math.min(file.size, offset + CHUNK_READ_SIZE);
+        const chunkBuf = await file.slice(offset, end).arrayBuffer();
+        merged.set(new Uint8Array(chunkBuf), offset);
+        offset = end;
+        onProgress?.({
+          percent: 5 + Math.round((offset / file.size) * 8),
+          step: `Reading file chunks (${Math.round((offset / file.size) * 100)}%)`,
+        });
+      }
+      return merged.buffer;
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') throw err;
+      rememberError('file.slice()', err);
+    }
+  }
+
+  // Attempt 3: Native arrayBuffer()
+  if (typeof file.arrayBuffer === 'function') {
+    try {
+      return await file.arrayBuffer();
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') throw err;
+      rememberError('arrayBuffer()', err);
+    }
+  }
+
+  // Attempt 4: FileReader fallback
+  if (typeof FileReader !== 'undefined' || fileReaderFn !== readWithFileReader) {
+    try {
+      onProgress?.({ percent: 8, step: 'Retrying read with FileReader...' });
+      return await fileReaderFn(file as unknown as Blob);
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') throw err;
+      rememberError('FileReader', err);
+    }
+  }
+
+  throw new ZipStageError('file-read', permissionErr ?? lastErr ?? new Error('Unable to read local file.'), attempts);
+}
+
+type ExtendedArchiveSource = ArchiveDataSource & {
+  getStream?: (path: string) => ReadableStream<Uint8Array> | null;
+};
+
+function createZipArchiveSource(zip: JSZip, entries: ArchiveEntryMeta[]): ExtendedArchiveSource {
+  return {
+    kind: 'zip',
+    entries,
+    hasFile: (path) => Boolean(zip.files[path] && !zip.files[path].dir),
+    readText: async (path) => {
+      const entry = zip.files[path];
+      if (!entry) throw new Error(`Entry not found in ZIP: ${path}`);
+      return entry.async('string');
+    },
+    readBlob: async (path, fallbackMime) => {
+      const entry = zip.files[path];
+      if (!entry) throw new Error(`Entry not found in ZIP: ${path}`);
+      const raw = await entry.async('blob');
+      return raw.type ? raw : new Blob([raw], { type: fallbackMime || mimeTypeForPath(path) });
+    },
+  };
+}
+
+function createFolderArchiveSource(
+  validFiles: FilteredFolderFile<File>[],
+  onProgress?: (update: LoadProgressUpdate) => void,
+  signal?: AbortSignal,
+): ExtendedArchiveSource {
+  const fileMap = new Map<string, File>();
+  const entries: ArchiveEntryMeta[] = new Array(validFiles.length);
+  for (let i = 0; i < validFiles.length; i++) {
+    const item = validFiles[i];
+    fileMap.set(item.path, item.file);
+    entries[i] = { path: item.path, sizeBytes: item.file.size || 0 };
+  }
+  const decoder = new TextDecoder('utf-8');
+  return {
+    kind: 'folder',
+    entries,
+    hasFile: (path) => fileMap.has(path),
+    getStream: (path) => {
+      const file = fileMap.get(path);
+      return file && typeof file.stream === 'function' ? file.stream() : null;
+    },
+    readText: async (path) => {
+      const file = fileMap.get(path);
+      if (!file) throw new Error(`File not found in folder: ${path}`);
+      const buf = await readLocalFileBytesWithFallback(file, onProgress, signal);
+      return decoder.decode(buf);
+    },
+    readBlob: async (path, fallbackMime) => {
+      const file = fileMap.get(path);
+      if (!file) throw new Error(`File not found in folder: ${path}`);
+      const buf = await readLocalFileBytesWithFallback(file, onProgress, signal);
+      return new Blob([buf], { type: file.type || fallbackMime || mimeTypeForPath(path) });
+    },
+  };
+}
+
+async function buildBundleFromSource(
+  source: ArchiveDataSource,
+  zip: JSZip | null,
+  archiveName: string,
+  skippedJunkCount: number,
+  onProgress: (update: LoadProgressUpdate) => void,
+  signal?: AbortSignal,
+): Promise<LoadedModelBundle> {
+  if (signal?.aborted) {
+    throw new DOMException('Loading cancelled', 'AbortError');
+  }
+
+  onProgress({ percent: 20, step: 'Indexing & sorting tiles in background worker' });
+
+  // Offload pre-filtering, flat O(1) basename Map matching, grouping & natural sorting to inline Blob Web Worker
+  // WITHOUT eagerly decompressing/reading every .obj and .mtl payload across subfolders.
+  const workerRes = await indexEntriesInWorker(source.entries, archiveName, signal);
+  const grouped = workerRes.grouped;
+  const totalSkipped = skippedJunkCount + workerRes.skippedCount;
+
+  if (grouped.tiles.length === 0) {
+    throw new Error('No .obj file found inside this archive or folder.');
+  }
+
+  const assetMaps = buildFlatAssetMaps(workerRes.validEntries);
+  const totalUncompressedBytes = source.entries.reduce((sum, e) => sum + e.sizeBytes, 0);
+  const deviceMemoryGb =
+    typeof navigator !== 'undefined' && 'deviceMemory' in navigator
+      ? Number((navigator as Navigator & { deviceMemory?: number }).deviceMemory) || undefined
+      : undefined;
+
+  const issues = detectArchiveDiagnostics(
+    grouped,
+    undefined,
+    { totalUncompressedBytes, deviceMemoryGb },
+  );
+
+  if (totalSkipped > 0) {
+    issues.push(
+      createDiagnosticIssue({
+        severity: 'info',
+        code: 'UNMATCHED_ASSET',
+        tileName: archiveName,
+        title: `已自動略過 ${totalSkipped} 個系統／快取檔`,
+        reason: '掃描時已自動忽略 .trashed-*、__MACOSX/、._*、.DS_Store、縮圖快取或其他非 3D 資產檔案。',
+        suggestion: '無需手動清理；只保留有效嘅 .obj、.mtl 及貼圖檔參與排序與載入。',
+      }),
+    );
+  }
+
+  const rootGroup = new THREE.Group();
+  const modelObject = new THREE.Group();
+  rootGroup.add(modelObject);
+
+  return {
+    rootGroup,
+    modelObject,
+    source,
+    zip,
+    grouped,
+    assetMaps,
+    quickStatsByTileId: new Map(),
+    usedWorker: workerRes.usedWorker,
+    skippedJunkCount: totalSkipped,
+    loadedTiles: new Map(),
+    failedTileIds: new Set(),
+    issues,
+    sharedOrigin: null,
+    sharedMinElev: null,
+    vertexCount: 0,
+    triangleCount: 0,
+    textureCount: 0,
+    estimatedMemoryBytes: 0,
+    alignmentDistance: 220,
+    recommendedNear: 0.5,
+    recommendedFar: 100000,
+  };
+}
+
+async function indexCsdiZipFromBuffer(
+  buffer: ArrayBuffer,
+  archiveName: string,
+  onProgress: (update: LoadProgressUpdate) => void,
+  signal?: AbortSignal,
+): Promise<LoadedModelBundle> {
+  if (signal?.aborted) {
+    throw new DOMException('Loading cancelled', 'AbortError');
+  }
+
+  onProgress({ percent: 15, step: 'Indexing archive entries & tile IDs' });
+  let zip: JSZip;
+  try {
+    zip = await JSZip.loadAsync(buffer);
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError') throw err;
+    throw new ZipStageError('unzip', err, ['JSZip.loadAsync']);
+  }
+  if (signal?.aborted) {
+    throw new DOMException('Loading cancelled', 'AbortError');
+  }
+
+  const entries: ArchiveEntryMeta[] = [];
+  let skippedJunkCount = 0;
+
+  for (const [path, obj] of Object.entries(zip.files)) {
+    if (obj.dir) continue;
+    if (isJunkAssetPath(path) || !isSupportedAssetPath(path)) {
+      skippedJunkCount += 1;
+      continue;
+    }
+    entries.push({ path, sizeBytes: getZipEntryUncompressedSize(obj) });
+  }
+
+  const source = createZipArchiveSource(zip, entries);
+  return buildBundleFromSource(source, zip, archiveName, skippedJunkCount, onProgress, signal);
+}
+
+/**
+ * Indexes a ZIP archive and groups companion .mtl and texture assets under each
+ * parsed/sorted .obj tile entry without decoding every tile upfront.
+ */
+export async function indexCsdiZipArchive(
+  file: File,
+  onProgress: (update: LoadProgressUpdate) => void,
+  signal?: AbortSignal,
+): Promise<LoadedModelBundle> {
+  onProgress({ percent: 5, step: 'Reading ZIP archive' });
+  const buffer = await readLocalFileBytesWithFallback(file, onProgress, signal);
+  return indexCsdiZipFromBuffer(buffer, file.name, onProgress, signal);
+}
+
+/**
+ * Indexes an extracted multi-level folder (e.g. 11-SE-20A/11-SE-20A-1/...) directly,
+ * filtering out Android trash, macOS metadata, and thumbnail caches.
+ */
+export async function indexCsdiFolderArchive(
+  files: ArrayLike<File>,
+  onProgress: (update: LoadProgressUpdate) => void,
+  signal?: AbortSignal,
+  folderLabel?: string,
+): Promise<LoadedModelBundle> {
+  onProgress({ percent: 8, step: 'Scanning folder & skipping cache/junk files' });
+  const { valid, skippedCount, rootFolderName } = filterFolderFiles(files);
+  if (signal?.aborted) {
+    throw new DOMException('Loading cancelled', 'AbortError');
+  }
+  const archiveName = folderLabel || rootFolderName || 'Local Folder';
+  if (valid.length === 0) {
+    throw new Error('No .obj file found inside this folder.');
+  }
+  const source = createFolderArchiveSource(valid, onProgress, signal);
+  return buildBundleFromSource(source, null, archiveName, skippedCount, onProgress, signal);
+}
+
+/**
+ * Lightweight Quick Preview: reads ONLY v/vn/vt/f counts (streaming chunk-by-chunk from local
+ * folder files when supported) without parsing textures or creating Three.js buffers.
+ */
+export async function quickPreviewTileInBundle(
+  bundle: LoadedModelBundle,
+  tile: TileGroup,
+  signal?: AbortSignal,
+): Promise<ObjQuickStats> {
+  const cached = bundle.quickStatsByTileId.get(tile.id);
+  if (cached) return cached;
+
+  const extSource = bundle.source as ExtendedArchiveSource;
+  const stream = extSource.getStream ? extSource.getStream(tile.objPath) : null;
+  let stats: ObjQuickStats;
+  if (stream) {
+    stats = await scanObjQuickStatsFromStream(stream, signal);
+  } else {
+    const raw = await bundle.source.readText(tile.objPath);
+    stats = scanObjQuickStats(raw);
+  }
+  bundle.quickStatsByTileId.set(tile.id, stats);
+  return stats;
+}
+
+/**
+ * Extracts and parses a single tile group (its .obj, companion .mtl, and companion textures)
+ * lazily on demand using O(1) flat basename Maps and single-pass OBJ preprocessing.
+ */
+export async function loadTileIntoBundle(
+  bundle: LoadedModelBundle,
+  tile: TileGroup,
+  getThrottle: () => ThrottleConfig,
+  axisMode: AxisMode,
+  maxAnisotropy: number,
+  wireframe: boolean,
+  onProgress?: (update: LoadProgressUpdate) => void,
+  signal?: AbortSignal,
+): Promise<LoadedTileAsset> {
+  if (bundle.loadedTiles.has(tile.id)) {
+    return bundle.loadedTiles.get(tile.id)!;
+  }
+
+  const registry = new TextureUrlRegistry();
+  const checkAborted = () => {
+    if (signal?.aborted) {
+      registry.revokeAll();
+      throw new DOMException('Loading cancelled', 'AbortError');
+    }
+  };
+
+  try {
+    const tileIssues: TileDiagnosticIssue[] = [];
+    const textureDims: TextureDimension[] = [];
+    const yielder = new TimeSliceYielder();
+
+    // Lazily read ONLY this tile's OBJ text first so we can resolve custom mtllib references in O(1)
+    checkAborted();
+    onProgress?.({ percent: 30, step: `${tile.objName}: reading geometry` });
+    if (!bundle.source.hasFile(tile.objPath)) {
+      throw new Error(`OBJ file not found: ${tile.objPath}`);
+    }
+    const rawObjText = await bundle.source.readText(tile.objPath);
+    checkAborted();
+
+    // Single-pass lightweight OBJ preprocessing (strip comments #, blank lines, redundant whitespace)
+    const objHead = rawObjText.slice(0, 2048);
+    const mtllibMatch = objHead.match(/^\s*mtllib\s+(.+)$/im);
+    const declaredMtl = mtllibMatch && mtllibMatch[1] ? mtllibMatch[1].trim() : tile.declaredMtlLib;
+
+    // Resolve MTL path lazily via O(1) flat basename Map when not already grouped
+    let mtlPaths = tile.mtlPaths.length > 0 ? tile.mtlPaths : bundle.grouped.unassignedMtlPaths;
+    if (declaredMtl && mtlPaths.length === 0) {
+      const refNorm = normalizeZipPath(declaredMtl);
+      const exactMtl = bundle.assetMaps.pathMap.get(refNorm);
+      const baseMtl = !exactMtl ? bundle.assetMaps.baseNameMap.get(getBaseName(refNorm))?.[0] : undefined;
+      const foundMtl = exactMtl || baseMtl;
+      if (foundMtl) {
+        mtlPaths = [foundMtl];
+      }
+    }
+
+    // Lazily read ONLY this tile's MTL text and resolve referenced textures via O(1) flat basename Map
+    let rawMtlText: string | null = null;
+    const texPathSet = new Set<string>(
+      tile.texturePaths.length > 0
+        ? tile.texturePaths
+        : bundle.grouped.unassignedTexturePaths,
+    );
+    if (mtlPaths.length > 0 && bundle.source.hasFile(mtlPaths[0])) {
+      onProgress?.({ percent: 38, step: `${tile.objName}: reading MTL` });
+      try {
+        rawMtlText = await bundle.source.readText(mtlPaths[0]);
+        const refs = extractReferencedTexturesFromMtl(rawMtlText);
+        for (let r = 0; r < refs.length; r++) {
+          const ref = refs[r];
+          const exactTex = bundle.assetMaps.pathMap.get(ref);
+          const baseTex = !exactTex ? bundle.assetMaps.baseNameMap.get(getBaseName(ref))?.[0] : undefined;
+          const foundTex = exactTex || baseTex;
+          if (foundTex) texPathSet.add(foundTex);
+        }
+      } catch (mtlReadErr) {
+        if ((mtlReadErr as Error)?.name === 'AbortError') throw mtlReadErr;
+        if (bundle.source.kind === 'folder' && isFilePermissionError(mtlReadErr)) {
+          throw mtlReadErr;
+        }
+      }
+    }
+
+    const texPaths = Array.from(texPathSet);
+    const totalTex = texPaths.length;
+
+    if (totalTex > 0) {
+      let processed = 0;
+      while (processed < totalTex) {
+        checkAborted();
+        const cfg = getThrottle();
+        const batchEnd = Math.min(totalTex, processed + cfg.textureBatchSize);
+        for (let i = processed; i < batchEnd; i++) {
+          const texPath = texPaths[i];
+          if (!bundle.source.hasFile(texPath)) {
+            tileIssues.push(
+              createDiagnosticIssue({
+                severity: 'warning',
+                code: 'MISSING_TEXTURE',
+                tileId: tile.id,
+                tileName: tile.objName,
+                title: '找不到貼圖檔案',
+                reason: `${bundle.source.kind === 'folder' ? '資料夾' : 'ZIP'} 內無法讀取貼圖「${texPath}」。`,
+                suggestion: '請確認檔案完整且沒有遺失該貼圖檔。',
+              }),
+            );
+            continue;
+          }
+          try {
+            const mime = mimeTypeForPath(texPath);
+            const typedBlob = await bundle.source.readBlob(texPath, mime);
+            const { blob: finalBlob, width, height } = await maybeDownscaleBlob(
+              typedBlob,
+              cfg.maxTextureSize,
+              mime,
+            );
+            textureDims.push({ width, height });
+            const blobUrl = URL.createObjectURL(finalBlob);
+            registry.register(texPath, blobUrl);
+          } catch (texErr) {
+            if ((texErr as Error)?.name === 'AbortError') throw texErr;
+            if (bundle.source.kind === 'folder' && isFilePermissionError(texErr)) {
+              throw texErr;
+            }
+            const detail = texErr instanceof Error ? texErr.message : String(texErr);
+            tileIssues.push(
+              createDiagnosticIssue({
+                severity: 'warning',
+                code: 'MISSING_TEXTURE',
+                tileId: tile.id,
+                tileName: tile.objName,
+                title: '貼圖解碼失敗',
+                reason: `無法解碼貼圖「${texPath}」，該表面將以純色顯示。`,
+                suggestion: '請確認影像格式為標準 JPG／PNG 且未損毀，或切換至「Power Save」降低貼圖負載。',
+                detail,
+              }),
+            );
+          }
+        }
+        processed = batchEnd;
+        onProgress?.({
+          percent: 42 + Math.round((processed / totalTex) * 26),
+          step: `${tile.objName}: textures (${processed}/${totalTex})`,
+        });
+        await yielder.maybeYield(cfg.yieldBudgetMs, cfg.texturePauseMs);
+      }
+    }
+
+    checkAborted();
+    const manager = new THREE.LoadingManager();
+    manager.setURLModifier((url) => registry.resolve(url));
+
+    let materials: MTLLoader.MaterialCreator | null = null;
+    if (rawMtlText !== null) {
+      onProgress?.({ percent: 72, step: `${tile.objName}: parsing MTL` });
+      try {
+        const cleanedMtl = normalizeMtlTexturePaths(rawMtlText)
+          .split(/\r?\n/)
+          .filter((line) => {
+            const trimmed = line.trim();
+            const m = trimmed.match(
+              /^(?:map_ka|map_kd|map_ks|map_ke|map_ns|map_d|map_bump|bump|disp|decal|refl|norm)\s+(.+)$/i,
+            );
+            if (!m || !m[1]) return true;
+            const tokens = m[1].trim().split(/\s+/);
+            let idx = 0;
+            while (idx < tokens.length - 1) {
+              const t = tokens[idx];
+              if (t === '-s' || t === '-o' || t === '-t') idx += 4;
+              else if (t === '-mm') idx += 3;
+              else if (t.startsWith('-')) idx += 2;
+              else break;
+            }
+            if (idx >= tokens.length) idx = tokens.length - 1;
+            const resolved = registry.resolve(tokens.slice(idx).join(' '));
+            return resolved.startsWith('blob:') || resolved.startsWith('data:');
+          })
+          .join('\n');
+        const mtlLoader = new MTLLoader(manager);
+        materials = mtlLoader.parse(cleanedMtl, '');
+        materials.preload();
+      } catch (mtlErr) {
+        const detail = mtlErr instanceof Error ? mtlErr.message : String(mtlErr);
+        tileIssues.push(
+          createDiagnosticIssue({
+            severity: 'warning',
+            code: 'MISSING_MTL',
+            tileId: tile.id,
+            tileName: tile.objName,
+            title: '.mtl 材質解析失敗',
+            reason: `讀取「${mtlPaths[0]}」時發生錯誤，模型將以預設灰白色顯示。`,
+            suggestion: '請確認 .mtl 檔案格式正確（UTF-8 文字編碼且未損毀）。',
+            detail,
+          }),
+        );
+      }
+      const cfg = getThrottle();
+      await yielder.maybeYield(cfg.yieldBudgetMs, cfg.meshPauseMs);
+    }
+
+    checkAborted();
+    onProgress?.({ percent: 78, step: `${tile.objName}: preprocessing & parsing OBJ` });
+    const cleanedObjText = preprocessObjText(rawObjText);
+    const objLoader = new OBJLoader(manager);
+    if (materials) {
+      objLoader.setMaterials(materials);
+    }
+    const rawTileObj = objLoader.parse(cleanedObjText);
+    checkAborted();
+
+    const meshes: THREE.Mesh[] = [];
+    rawTileObj.traverse((child) => {
+      if ((child as THREE.Mesh).isMesh) {
+        meshes.push(child as THREE.Mesh);
+      }
+    });
+
+    let vertexCount = 0;
+    let triangleCount = 0;
+    for (let i = 0; i < meshes.length; i++) {
+      checkAborted();
+      const mesh = meshes[i];
+      const geom = mesh.geometry;
+      if (geom) {
+        const pos = geom.getAttribute('position');
+        if (pos) {
+          vertexCount += pos.count;
+          triangleCount += geom.index
+            ? Math.floor(geom.index.count / 3)
+            : Math.floor(pos.count / 3);
+        }
+        if (!geom.getAttribute('normal')) {
+          geom.computeVertexNormals();
+        }
+        geom.computeBoundingBox();
+        geom.computeBoundingSphere();
+      }
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const mat of mats) {
+        if (!mat) continue;
+        mat.side = THREE.DoubleSide;
+        const stdMat = mat as THREE.MeshStandardMaterial & THREE.MeshPhongMaterial;
+        if (stdMat.map) {
+          stdMat.map.colorSpace = THREE.SRGBColorSpace;
+          stdMat.map.anisotropy = Math.min(4, maxAnisotropy);
+          stdMat.map.needsUpdate = true;
+          if (stdMat.color) {
+            stdMat.color.setHex(0xffffff);
+          }
+        }
+        if ('wireframe' in mat) {
+          (mat as THREE.MeshStandardMaterial).wireframe = wireframe;
+        }
+        mat.needsUpdate = true;
+      }
+      const cfg = getThrottle();
+      if ((i + 1) % cfg.meshChunkSize === 0 && i + 1 < meshes.length) {
+        onProgress?.({
+          percent: 80 + Math.round(((i + 1) / meshes.length) * 15),
+          step: `${tile.objName}: meshes (${i + 1}/${meshes.length})`,
+        });
+        await yielder.maybeYield(cfg.yieldBudgetMs, cfg.meshPauseMs);
+      }
+    }
+
+    // Wrap tile inside a holder offset by the archive's shared origin to avoid FP32 jitter
+    rawTileObj.updateMatrixWorld(true);
+    const rawBounds = new THREE.Box3().setFromObject(rawTileObj);
+
+    if (!bundle.sharedOrigin && !rawBounds.isEmpty()) {
+      bundle.sharedOrigin = rawBounds.getCenter(new THREE.Vector3());
+    }
+
+    const holder = new THREE.Group();
+    holder.name = `tile:${tile.id}`;
+    if (bundle.sharedOrigin) {
+      rawTileObj.position.set(
+        -bundle.sharedOrigin.x,
+        -bundle.sharedOrigin.y,
+        -bundle.sharedOrigin.z,
+      );
+    }
+    holder.add(rawTileObj);
+    bundle.modelObject.add(holder);
+
+    const alignment = applyAxisOrientationAndCenter(
+      bundle.rootGroup,
+      bundle.modelObject,
+      axisMode,
+    );
+    bundle.alignmentDistance = alignment.distance;
+    bundle.recommendedNear = alignment.near;
+    bundle.recommendedFar = alignment.far;
+
+    const asset: LoadedTileAsset = {
+      tileId: tile.id,
+      object: holder,
+      registry,
+      vertexCount,
+      triangleCount,
+      textureCount: totalTex,
+      estimatedMemoryBytes: estimateMemoryBytes(vertexCount, triangleCount, textureDims),
+      rawBounds,
+      issues: tileIssues,
+    };
+
+    if (tileIssues.length > 0) {
+      bundle.issues.push(...tileIssues);
+    }
+    bundle.failedTileIds.delete(tile.id);
+    bundle.loadedTiles.set(tile.id, asset);
+    recalcBundleTotals(bundle);
+    return asset;
+  } catch (err) {
+    registry.revokeAll();
+    throw err;
+  }
+}
+
+async function loadInitialTiles(
+  bundle: LoadedModelBundle,
+  getThrottle: () => ThrottleConfig,
+  axisMode: AxisMode,
+  maxAnisotropy: number,
+  onProgress: (update: LoadProgressUpdate) => void,
+  signal: AbortSignal | undefined,
+  initialLoadLimit: number,
+): Promise<LoadedModelBundle> {
+  const tiles = bundle.grouped.tiles;
+  const targetCount = Math.min(tiles.length, Math.max(1, initialLoadLimit));
+  let loadedCount = 0;
+
+  for (let i = 0; i < tiles.length && loadedCount < targetCount; i++) {
+    const t = tiles[i];
+    try {
+      await loadTileIntoBundle(
+        bundle,
+        t,
+        getThrottle,
+        axisMode,
+        maxAnisotropy,
+        false,
+        (sub) => {
+          const base = 30 + (loadedCount / targetCount) * 65;
+          const span = 65 / targetCount;
+          const pct = Math.round(base + ((sub.percent - 30) / 70) * span);
+          onProgress({ percent: Math.max(30, Math.min(98, pct)), step: sub.step });
+        },
+        signal,
+      );
+      loadedCount += 1;
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') throw err;
+      if (bundle.source.kind === 'folder' && isFilePermissionError(err) && loadedCount === 0) {
+        disposeModelBundle(bundle);
+        throw err;
+      }
+      bundle.failedTileIds.add(t.id);
+      bundle.issues.push(classifyRuntimeError(err, t.objName, 'tile-load'));
+      // When initialLoadLimit > 1, advance even on error; when === 1, keep trying next valid tile
+      if (targetCount > 1) {
+        loadedCount += 1;
+      }
+    }
+  }
+
+  onProgress({ percent: 100, step: 'Ready' });
+  return bundle;
+}
+
+/**
+ * Convenience loader that indexes the archive, groups & sorts all tiles by ID/coordinate,
+ * and loads initial tiles (default up to 8 for user-picked ZIPs, or 1 for URL/Share launches).
+ */
+export async function loadCsdiZipArchive(
+  file: File,
+  getThrottle: () => ThrottleConfig,
+  axisMode: AxisMode,
+  maxAnisotropy: number,
+  onProgress: (update: LoadProgressUpdate) => void,
+  signal?: AbortSignal,
+  initialLoadLimit?: number,
+): Promise<LoadedModelBundle> {
+  const bundle = await indexCsdiZipArchive(file, onProgress, signal);
+  // Multi-subfolder ZIPs (e.g. 11-SE-20A-1 ~ 20): ONLY decompress the first/selected tile payload upfront
+  // and keep all other entries as lightweight metadata until clicked.
+  const uniqueFolders = countUniqueObjFolders(bundle.grouped.tiles);
+  const resolvedLimit =
+    initialLoadLimit !== undefined
+      ? initialLoadLimit
+      : uniqueFolders > 1
+        ? 1
+        : Math.min(bundle.grouped.tiles.length, 8);
+  return loadInitialTiles(
+    bundle,
+    getThrottle,
+    axisMode,
+    maxAnisotropy,
+    onProgress,
+    signal,
+    resolvedLimit,
+  );
+}
+
+/**
+ * Scans an extracted multi-level folder and auto-loads only the first valid tile by default,
+ * leaving remaining sorted tiles in the drawer for on-demand loading.
+ */
+export async function loadCsdiFolderArchive(
+  files: ArrayLike<File>,
+  getThrottle: () => ThrottleConfig,
+  axisMode: AxisMode,
+  maxAnisotropy: number,
+  onProgress: (update: LoadProgressUpdate) => void,
+  signal?: AbortSignal,
+  initialLoadLimit = 1,
+  folderLabel?: string,
+): Promise<LoadedModelBundle> {
+  const bundle = await indexCsdiFolderArchive(files, onProgress, signal, folderLabel);
+  return loadInitialTiles(
+    bundle,
+    getThrottle,
+    axisMode,
+    maxAnisotropy,
+    onProgress,
+    signal,
+    initialLoadLimit,
+  );
+}
+
+/**
+ * Fetches a .zip archive from a URL (e.g. URL query param or Web Share Target link)
+ * and loads only the first valid tile, leaving remaining tiles queued in the drawer.
+ */
+export async function loadCsdiZipFromUrl(
+  url: string,
+  titleHint: string | null,
+  getThrottle: () => ThrottleConfig,
+  axisMode: AxisMode,
+  maxAnisotropy: number,
+  onProgress: (update: LoadProgressUpdate) => void,
+  signal?: AbortSignal,
+): Promise<{ bundle: LoadedModelBundle; archiveName: string }> {
+  onProgress({ percent: 4, step: 'Downloading shared archive...' });
+  const res = await fetch(url, { signal });
+  if (!res.ok) {
+    throw new ZipStageError(
+      'file-read',
+      new Error(`HTTP ${res.status} ${res.statusText || 'Fetch failed'} (${url})`),
+      ['fetch()'],
+    );
+  }
+  const buffer = await res.arrayBuffer();
+  const inferredName =
+    titleHint ||
+    decodeURIComponent((url.split('?')[0].split('/').pop() || 'shared-map.zip').trim()) ||
+    'shared-map.zip';
+  const bundle = await indexCsdiZipFromBuffer(buffer, inferredName, onProgress, signal);
+  await loadInitialTiles(bundle, getThrottle, axisMode, maxAnisotropy, onProgress, signal, 1);
+  return { bundle, archiveName: inferredName };
+}

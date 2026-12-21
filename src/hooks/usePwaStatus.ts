@@ -1,0 +1,233 @@
+import { useCallback, useEffect, useState } from 'react';
+
+export interface SwCacheStatus {
+  registered: boolean;
+  ready: boolean;
+  version: string;
+  shellCount: number;
+  runtimeCount: number;
+  totalCount: number;
+  error: string | null;
+}
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
+}
+
+const DEFAULT_CACHE_STATUS: SwCacheStatus = {
+  registered: false,
+  ready: false,
+  version: '-',
+  shellCount: 0,
+  runtimeCount: 0,
+  totalCount: 0,
+  error: null,
+};
+
+function sendSwMessage<T>(sw: ServiceWorker, message: Record<string, unknown>, timeoutMs = 1500): Promise<T | null> {
+  return new Promise((resolve) => {
+    const channel = new MessageChannel();
+    const timer = window.setTimeout(() => resolve(null), timeoutMs);
+    channel.port1.onmessage = (ev) => {
+      window.clearTimeout(timer);
+      resolve(ev.data as T);
+    };
+    try {
+      sw.postMessage(message, [channel.port2]);
+    } catch {
+      window.clearTimeout(timer);
+      resolve(null);
+    }
+  });
+}
+
+export function useOnlineStatus(): boolean {
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true,
+  );
+
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
+  return isOnline;
+}
+
+export function useServiceWorkerCache() {
+  const [status, setStatus] = useState<SwCacheStatus>(DEFAULT_CACHE_STATUS);
+
+  const refreshCacheStatus = useCallback(async () => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+      setStatus({ ...DEFAULT_CACHE_STATUS, error: '瀏覽器不支援 Service Worker' });
+      return;
+    }
+    try {
+      const reg = await navigator.serviceWorker.getRegistration();
+      const sw = navigator.serviceWorker.controller || reg?.active || reg?.waiting || reg?.installing;
+      if (!reg) {
+        setStatus(DEFAULT_CACHE_STATUS);
+        return;
+      }
+      if (sw) {
+        const res = await sendSwMessage<{
+          version: string;
+          shellCount: number;
+          runtimeCount: number;
+          totalCount: number;
+        }>(sw, { type: 'GET_CACHE_STATUS' });
+        if (res) {
+          setStatus({
+            registered: true,
+            ready: true,
+            version: res.version,
+            shellCount: res.shellCount,
+            runtimeCount: res.runtimeCount,
+            totalCount: res.totalCount,
+            error: null,
+          });
+          return;
+        }
+      }
+      // Fallback: inspect CacheStorage directly
+      if (typeof caches !== 'undefined') {
+        const keys = await caches.keys();
+        let total = 0;
+        for (const k of keys) {
+          const c = await caches.open(k);
+          const items = await c.keys();
+          total += items.length;
+        }
+        setStatus({
+          registered: true,
+          ready: Boolean(reg.active),
+          version: keys[0] || 'active',
+          shellCount: total,
+          runtimeCount: 0,
+          totalCount: total,
+          error: null,
+        });
+        return;
+      }
+      setStatus({ ...DEFAULT_CACHE_STATUS, registered: true, ready: Boolean(reg.active) });
+    } catch (err) {
+      setStatus({
+        ...DEFAULT_CACHE_STATUS,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }, []);
+
+  const clearOfflineCaches = useCallback(async () => {
+    try {
+      const reg = await navigator.serviceWorker?.getRegistration();
+      const sw = navigator.serviceWorker?.controller || reg?.active;
+      if (sw) {
+        await sendSwMessage(sw, { type: 'CLEAR_CACHES' });
+      }
+      if (typeof caches !== 'undefined') {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+      await refreshCacheStatus();
+      return true;
+    } catch {
+      return false;
+    }
+  }, [refreshCacheStatus]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+    if (window.location.protocol !== 'http:' && window.location.protocol !== 'https:') return;
+
+    let cancelled = false;
+    const register = async () => {
+      try {
+        const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+        if (cancelled) return;
+        reg.addEventListener('updatefound', () => {
+          const next = reg.installing;
+          next?.addEventListener('statechange', () => {
+            if (!cancelled && (next.state === 'installed' || next.state === 'activated')) {
+              void refreshCacheStatus();
+            }
+          });
+        });
+        await refreshCacheStatus();
+      } catch (err) {
+        if (!cancelled) {
+          setStatus({
+            ...DEFAULT_CACHE_STATUS,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    };
+
+    const onControllerChange = () => {
+      if (!cancelled) void refreshCacheStatus();
+    };
+    navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
+    void register();
+
+    return () => {
+      cancelled = true;
+      navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
+    };
+  }, [refreshCacheStatus]);
+
+  return { cacheStatus: status, refreshCacheStatus, clearOfflineCaches };
+}
+
+export function usePWAInstall() {
+  const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [isInstalled, setIsInstalled] = useState<boolean>(false);
+  const [isIOS, setIsIOS] = useState<boolean>(false);
+
+  useEffect(() => {
+    const isStandalone =
+      window.matchMedia('(display-mode: standalone)').matches ||
+      (window.navigator as unknown as { standalone?: boolean }).standalone === true;
+    setIsInstalled(isStandalone);
+
+    const ua = window.navigator.userAgent.toLowerCase();
+    setIsIOS(/iphone|ipad|ipod/.test(ua));
+
+    const handleBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setDeferredPrompt(e as BeforeInstallPromptEvent);
+    };
+    const handleAppInstalled = () => {
+      setIsInstalled(true);
+      setDeferredPrompt(null);
+    };
+
+    window.addEventListener('beforeinstallprompt', handleBeforeInstall);
+    window.addEventListener('appinstalled', handleAppInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', handleBeforeInstall);
+      window.removeEventListener('appinstalled', handleAppInstalled);
+    };
+  }, []);
+
+  const install = useCallback(async () => {
+    if (!deferredPrompt) return false;
+    await deferredPrompt.prompt();
+    const { outcome } = await deferredPrompt.userChoice;
+    if (outcome === 'accepted') {
+      setIsInstalled(true);
+      setDeferredPrompt(null);
+      return true;
+    }
+    return false;
+  }, [deferredPrompt]);
+
+  return { isInstallable: Boolean(deferredPrompt), isInstalled, isIOS, install };
+}
