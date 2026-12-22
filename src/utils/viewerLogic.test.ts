@@ -19,6 +19,7 @@ import {
   formatTileDisplayName,
 } from './sceneMath';
 import { buildStandaloneSingleFileHtml } from './standaloneHtmlGenerator';
+import { BlobWriter, TextReader, ZipWriter, configure as configureZipJsTest } from '@zip.js/zip.js';
 import {
   ZipStageError,
   classifyRuntimeError,
@@ -26,7 +27,12 @@ import {
   formatErrorLogForCopy,
   isFilePermissionError,
 } from './tileDiagnostics';
-import { readLocalFileBytesWithFallback } from './zipSceneLoader';
+import {
+  ZIP64_BOUNDARY_BYTES,
+  disposeModelBundle,
+  indexCsdiZipArchive,
+  readLocalFileBytesWithFallback,
+} from './zipSceneLoader';
 import {
   compareNaturalStrings,
   extractReferencedTexturesFromMtl,
@@ -744,7 +750,7 @@ test('sessionPersistence persists lightweight metadata only, enforces caps, hand
 
   // 6. PWA artifacts, subpath compatibility, safe SW HTML caching, ErrorBoundary & deploy workflow
   const swSrc = fs.readFileSync('public/sw.js', 'utf8');
-  assert.ok(swSrc.includes("CACHE_VERSION = 'csdi-3d-v4'"));
+  assert.ok(swSrc.includes("CACHE_VERSION = 'csdi-3d-v5'"));
   assert.ok(swSrc.includes('PRECACHE_URLS'));
   assert.ok(swSrc.includes('self.registration.scope'));
   assert.ok(swSrc.includes('isCacheableHtmlResponse'));
@@ -820,5 +826,95 @@ test('sessionPersistence persists lightweight metadata only, enforces caps, hand
   assert.ok(html.includes('for="folder-file-input"'));
   assert.ok(html.includes('FILE_PICKER_UNAVAILABLE'));
   assert.ok(html.includes('lang="zh-Hant-HK"'));
+  assert.ok(html.includes('@zip.js/zip.js'));
+  assert.ok(html.includes('BlobReader'));
+  assert.ok(html.includes('ZipReader'));
+  assert.ok(html.includes('ZIP64_UNSUPPORTED'));
+  assert.ok(html.includes('ERR_EOCDR_NOT_FOUND'));
 });
+
+test('ZIP64 streaming loader reads Central Directory via slice() without whole-file arrayBuffer(), formats >2GB size, and distinguishes ZIP64 / EOCDR truncation / permission errors', async () => {
+  configureZipJsTest({ useWebWorkers: false });
+
+  // 1. GB formatting for 2.25 GiB archive
+  const archive225Gb = Math.round(2.25 * 1024 * 1024 * 1024);
+  assert.equal(formatBytes(archive225Gb), '2.25 GB');
+  assert.ok(archive225Gb > ZIP64_BOUNDARY_BYTES);
+
+  // 2. Error classification with 2.25GB ZIP64 context
+  const ctx225 = { fileSizeBytes: archive225Gb, isZip64: true, engine: 'zip.js' as const };
+
+  const jszipOverflow = classifyRuntimeError(
+    new ZipStageError('unzip', new Error('Corrupted zip or bug: unexpected signature, asked index = -1873892089'), ['JSZip.loadAsync'], ctx225),
+    '11-SE-20A.zip',
+    'unzip',
+    ctx225,
+  );
+  assert.equal(jszipOverflow.code, 'ZIP64_UNSUPPORTED');
+  assert.ok(jszipOverflow.reason.includes('2.25 GB'));
+  assert.ok(jszipOverflow.reason.includes('ZIP64'));
+
+  const truncatedErr = classifyRuntimeError(
+    new ZipStageError('unzip', new Error('ERR_EOCDR_NOT_FOUND: End of central directory not found'), ['zip.js BlobReader.getEntries'], ctx225),
+    '11-SE-20A.zip',
+    'unzip',
+    ctx225,
+  );
+  assert.equal(truncatedErr.code, 'CORRUPT_ZIP');
+  assert.ok(truncatedErr.title.includes('檔尾截斷'));
+  assert.ok(truncatedErr.reason.includes('2.25 GB'));
+
+  const permErr = classifyRuntimeError(
+    new ZipStageError('file-read', new DOMException('Permission denied', 'NotReadableError'), ['file.slice() 權限檢查'], ctx225),
+    '11-SE-20A.zip',
+    'file-read',
+    ctx225,
+  );
+  assert.equal(permErr.code, 'FILE_PERMISSION_LOST');
+  assert.ok(permErr.reason.includes('2.25 GB'));
+
+  // 3. Build a real >70KB ZIP64 archive via ZipWriter({ zip64: true }) so EOCDR scan uses slice() offsets and prove outer file.arrayBuffer() is NOT called
+  const writer = new ZipWriter(new BlobWriter('application/zip'), { zip64: true, level: 0 });
+  const paddingVerts = Array.from({ length: 6000 }, (_, i) => `v ${i} 0 0`).join('\n');
+  await writer.add('11-SE-20A/11-SE-20A-1/Tile_1.obj', new TextReader(`v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n${paddingVerts}\n`));
+  await writer.add('11-SE-20A/11-SE-20A-2/Tile_2.obj', new TextReader('v 0 0 1\nv 1 0 1\nv 0 1 1\nf 1 2 3\n'));
+  await writer.add('__MACOSX/._Tile_1.obj', new TextReader('junk'));
+  await writer.add('11-SE-20A/.trashed-1700000-Tile_2.obj', new TextReader('junk'));
+  const realBlob = await writer.close();
+
+  const streamingFile = new File([realBlob], '11-SE-20A.zip', { type: 'application/zip' });
+  let wholeArrayBufferCalled = false;
+  let sliceCalls = 0;
+  const origSlice = streamingFile.slice.bind(streamingFile);
+  streamingFile.slice = ((start?: number, end?: number, contentType?: string) => {
+    sliceCalls += 1;
+    return origSlice(start, end, contentType);
+  }) as typeof streamingFile.slice;
+  streamingFile.arrayBuffer = async () => {
+    wholeArrayBufferCalled = true;
+    throw new Error('Must not load whole archive into RAM via outer file.arrayBuffer()!');
+  };
+
+  const progressSteps: string[] = [];
+  const bundle = await indexCsdiZipArchive(streamingFile, (p) => progressSteps.push(p.step));
+
+  try {
+    assert.equal(wholeArrayBufferCalled, false);
+    assert.ok(sliceCalls >= 2);
+    assert.equal(bundle.zipEngine, 'zip.js');
+    assert.equal(bundle.isZip64, true);
+    assert.equal(bundle.archiveBytes, realBlob.size);
+    assert.equal(bundle.grouped.tiles.length, 2);
+    assert.equal(bundle.skippedJunkCount, 2);
+    assert.ok(progressSteps.some((s) => s.includes('Scanning Central Directory')));
+
+    // Lazy per-tile read extracts only the requested tile's payload
+    const obj1 = await bundle.source.readText(bundle.grouped.tiles[0].objPath);
+    assert.ok(obj1.includes('v 0 0 0'));
+    assert.ok(bundle.issues.some((i) => i.title.includes('ZIP64 串流按需索引')));
+  } finally {
+    disposeModelBundle(bundle);
+  }
+});
+
 

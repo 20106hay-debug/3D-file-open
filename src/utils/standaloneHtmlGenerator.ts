@@ -278,7 +278,8 @@ export function buildStandaloneSingleFileHtml(): string {
     {
       "imports": {
         "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
-        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
+        "@zip.js/zip.js": "https://cdn.jsdelivr.net/npm/@zip.js/zip.js@2.28.0/index.js"
       }
     }
   </script>
@@ -613,6 +614,11 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { MTLLoader } from 'three/addons/loaders/MTLLoader.js';
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { BlobReader, BlobWriter, TextWriter, ZipReader, configure as configureZipJs } from '@zip.js/zip.js';
+
+configureZipJs({ useWebWorkers: false });
+const ZIP64_BOUNDARY_BYTES = 2 * 1024 * 1024 * 1024;
+const JSZIP_LEGACY_MAX_BYTES = 512 * 1024 * 1024;
 
 const TEXTURE_EXT = new Set(['jpg', 'jpeg', 'png', 'webp', 'bmp']);
 const MTL_MAP_DIRS = new Set(['map_ka','map_kd','map_ks','map_ke','map_ns','map_d','map_bump','bump','disp','decal','refl','norm']);
@@ -673,6 +679,8 @@ function yieldMain(ms) {
 }
 function fmtBytes(b) {
   if (!b || b <= 0) return '0 KB';
+  const gb = b / (1024 * 1024 * 1024);
+  if (gb >= 1) return gb.toFixed(2) + ' GB';
   const mb = b / (1024 * 1024);
   return mb < 0.1 ? Math.max(1, Math.round(b / 1024)) + ' KB' : mb.toFixed(1) + ' MB';
 }
@@ -943,7 +951,8 @@ function createTab() {
     status: 'empty', progress: 0, step: '', error: '', fatalIssue: null, issues: [],
     axisMode: 'z-up', wireframe: false,
     sortMode: 'id-asc', drawerOpen: false, drawerView: 'tiles', expanded: {},
-    source: null, sourceMeta: null, zip: null, tiles: [], tileBookmarks: [],
+    source: null, sourceMeta: null, zip: null, zipReader: null, zipEngine: 'zip.js', archiveBytes: 0, isZip64: false,
+    tiles: [], tileBookmarks: [],
     loadedTileIds: [], loadedTileNames: [], pendingRestoreCamera: null,
     assetMaps: null, unassignedMtls: [], unassignedTexs: [],
     failedIds: new Set(), quickStats: {}, previewingIds: {}, usedWorker: false,
@@ -1086,6 +1095,8 @@ function hydrateTabFromPersisted(pt) {
   tab.fileName = pt.fileName || '';
   tab.sourceKind = (pt.sourceKind === 'folder' || pt.sourceKind === 'url') ? pt.sourceKind : 'zip';
   tab.sourceMeta = pt.sourceMeta || null;
+  tab.archiveBytes = (pt.sourceMeta && Number.isFinite(pt.sourceMeta.sizeBytes)) ? pt.sourceMeta.sizeBytes : 0;
+  tab.isZip64 = tab.sourceKind !== 'folder' && tab.archiveBytes >= ZIP64_BOUNDARY_BYTES;
   tab.archiveId = pt.archiveId || null;
   tab.axisMode = pt.axisMode === 'y-up' ? 'y-up' : 'z-up';
   tab.wireframe = !!pt.wireframe;
@@ -1136,50 +1147,81 @@ function isPermissionErr(err) {
   if (name === 'NotReadableError' || name === 'SecurityError') return true;
   return /permission problems that have occurred after a reference to a file was acquired|NotReadableError|SecurityError|could not be read.*permission|permission denied/i.test(msg);
 }
-function makeStageErr(stage, origErr, attempts) {
+function isZip64LimitErr(msg) {
+  return /asked index = -\d+|ERR_UNSUPPORTED_FORMAT|ERR_UNSUPPORTED_UINT64|uint64|64-bit|zip64|exceeds maximum|offset.*negative/i.test(String(msg || ''));
+}
+function isZipTruncErr(msg) {
+  return /ERR_EOCDR_NOT_FOUND|ERR_EOCDR_LOCATOR_ZIP64_NOT_FOUND|end of central directory|unexpected end of file|truncated|EOF reached/i.test(String(msg || ''));
+}
+function makeStageErr(stage, origErr, attempts, ctx) {
   const e = new Error(getErrMsg(origErr));
   e.stage = stage;
   e.originalName = getErrName(origErr) || 'Error';
   e.originalMessage = getErrMsg(origErr) || 'Unknown error';
   e.attempts = attempts || [];
+  e.ctx = ctx || null;
   return e;
 }
-function formatErrDetail(err) {
+function formatErrDetail(err, ctx) {
   const name = getErrName(err) || 'Error';
   const msg = getErrMsg(err) || 'Unknown error';
+  const effCtx = (err && err.ctx) ? err.ctx : ctx;
   let out = name + ': ' + msg;
+  if (effCtx) {
+    const parts = [];
+    if (effCtx.fileSizeBytes > 0) parts.push('檔案大小：' + fmtBytes(effCtx.fileSizeBytes));
+    parts.push('ZIP64：' + (effCtx.isZip64 ? '已啟用' : '否'));
+    if (effCtx.engine) parts.push('引擎：' + effCtx.engine);
+    out += '\\n檔案資訊：' + parts.join('｜');
+  }
   if (err && Array.isArray(err.attempts) && err.attempts.length) {
     out += '\\n嘗試途徑：' + err.attempts.join(' → ');
   }
   return out;
 }
 
-function classifyErr(err, targetName, stage) {
+function classifyErr(err, targetName, stage, ctx) {
   const effStage = (err && err.stage) ? err.stage : stage;
+  const effCtx = (err && err.ctx) ? err.ctx : ctx;
   const msg = getErrMsg(err);
   const name = getErrName(err);
-  const detail = formatErrDetail(err);
+  const detail = formatErrDetail(err, effCtx);
+  const sizeNote = effCtx && effCtx.fileSizeBytes > 0
+    ? ('（' + fmtBytes(effCtx.fileSizeBytes) + (effCtx.isZip64 ? ' · ZIP64' : '') + '）')
+    : '';
 
-  // 1. Android file permission / content:// access lost MUST come BEFORE CORRUPT_ZIP
+  // 1. Android file permission / content:// access lost MUST come BEFORE ZIP/CORRUPT_ZIP
   if (isPermissionErr(err)) {
     return makeIssue(
       'error',
       'FILE_PERMISSION_LOST',
       targetName,
-      'Android 檔案存取權限已失效',
-      'Android 檔案／資料夾存取權限已失效，請喺檔案選擇器切換至本機 Download 資料夾重新授權或揀選 .zip／資料夾（避免由『最近』或搜尋結果揀檔）',
-      '請按下方「重新授權此資料夾／檔案」，喺選擇器左側選單揀選本機儲存空間嘅「Download」／「下載」資料夾重新開啟，避免由「最近」、搜尋結果或雲端捷徑揀選。',
+      '檔案／資料夾存取權限已失效',
+      'Android／系統檔案存取權限已失效' + sizeNote + '，請於檔案選擇器切換至本機 Download 資料夾重新授權或揀選 .zip／資料夾（避免由『最近』或搜尋結果揀檔）',
+      '請按下方「重新授權此資料夾／檔案」，喺選擇器左側選單揀選本機儲存空間嘅「Download」／「下載」資料夾重新開啟。',
+      detail
+    );
+  }
+  // 2. ZIP64 (>2GB) / 32-bit offset overflow / unsupported compression method
+  if (isZip64LimitErr(msg)) {
+    return makeIssue(
+      'error',
+      'ZIP64_UNSUPPORTED',
+      targetName,
+      'ZIP64 超大型壓縮檔格式或偏移量受限',
+      '檔案「' + targetName + '」' + sizeNote + ' 觸及 ZIP64／32-bit 偏移量上限或使用了瀏覽器未支援之壓縮演算法（例如 Deflate64 / BZIP2 / 加密）。',
+      '系統已預設啟用 @zip.js/zip.js ZIP64 串流讀取；若原檔使用非標準壓縮或已加密，請改以標準 Deflate / Store 重新壓縮成 ZIP64，或解壓後用「選擇資料夾」開啟。',
       detail
     );
   }
   if (name === 'RangeError' || /out of memory|array buffer allocation|allocation failed|memory limit|cannot allocate/i.test(msg)) {
-    return makeIssue('error', 'OUT_OF_MEMORY', targetName, '記憶體不足', '處理「' + targetName + '」時瀏覽器記憶體耗盡。', '請切換至 Power Save 模式、關閉其他分頁或逐個載入 Tile。', detail);
+    return makeIssue('error', 'OUT_OF_MEMORY', targetName, '記憶體不足', '處理「' + targetName + '」' + sizeNote + ' 時瀏覽器記憶體耗盡。', '請切換至 Power Save 模式、關閉其他分頁，或利用按需串流逐個載入 Tile。', detail);
   }
   if (effStage === 'webgl' || /context lost|webgl/i.test(msg)) {
     return makeIssue('error', 'WEBGL_CONTEXT_LOST', targetName, 'WebGL 繪圖內容中斷', 'GPU 驅動或瀏覽器因負載過高回收 3D 內容。', '請按 Release All 並切換至 Power Save 模式再重新載入。', detail);
   }
   if (/no \\.obj file/i.test(msg)) {
-    return makeIssue('error', 'EMPTY_ARCHIVE', targetName, '找不到有效的 .obj 模型檔', '「' + targetName + '」不含任何有效嘅 .obj 3D 模型。', '請確認下載的是 CSDI OBJ 格式 .zip 或已解壓資料夾，且並非只有快取／垃圾檔。', detail);
+    return makeIssue('error', 'EMPTY_ARCHIVE', targetName, '找不到有效的 .obj 模型檔', '「' + targetName + '」' + sizeNote + ' 不含任何有效嘅 .obj 3D 模型。', '請確認下載的是 CSDI OBJ 格式 .zip 或已解壓資料夾，且並非只有快取／垃圾檔。', detail);
   }
   if (effStage === 'file-read') {
     return makeIssue(
@@ -1187,16 +1229,28 @@ function classifyErr(err, targetName, stage) {
       'FILE_READ_ERROR',
       targetName,
       '無法讀取本機檔案／資料夾（非壓縮檔損毀）',
-      '瀏覽器未能讀取「' + targetName + '」嘅位元組內容（已先後嘗試 arrayBuffer()、file.slice() 分塊及 FileReader）。',
+      '瀏覽器未能讀取「' + targetName + '」' + sizeNote + ' 之位元組（串流分塊或權限檢查未通過）。',
       '請確認檔案或資料夾仍存在於本機「Download」資料夾且未有被其他 App 鎖定或同步中，再按「重新授權此資料夾／檔案」重試。',
       detail
     );
   }
-  // Only classify as CORRUPT_ZIP when actually inside JSZip extraction with ZIP structural errors
-  if (effStage === 'unzip' && /end of central directory|central directory|bad crc|crc|invalid zip|not a zip|bad zip|corrupted zip|corrupt|invalid signature|signature|compressed data|unexpected end of file/i.test(msg)) {
-    return makeIssue('error', 'CORRUPT_ZIP', targetName, 'ZIP 壓縮檔損毀或格式無效', '進入 JSZip 解壓階段後發生中央目錄／CRC／簽名錯誤，「' + targetName + '」可能下載中斷或損毀。', '請從 CSDI 門戶重新下載並檢查檔案大小。', detail);
+  if (effStage === 'unzip' || isZipTruncErr(msg) || /central directory|bad crc|crc|invalid zip|not a zip|bad zip|corrupted zip|corrupt|invalid signature|signature|compressed data/i.test(msg)) {
+    const truncated = isZipTruncErr(msg);
+    return makeIssue(
+      'error',
+      'CORRUPT_ZIP',
+      targetName,
+      truncated ? 'ZIP 檔尾截斷／下載未完成' : 'ZIP 壓縮檔損毀或簽名錯誤',
+      truncated
+        ? '掃描 Central Directory 失敗，找不到檔尾 End of Central Directory / ZIP64 Locator，檔案「' + targetName + '」' + sizeNote + ' 可能尚未下載完成或於傳輸途中被截斷。'
+        : '進入 ZIP 解壓階段後發生中央目錄／CRC／簽名錯誤，「' + targetName + '」' + sizeNote + ' 內部資料塊可能損毀。',
+      truncated
+        ? '請核對檔案大小是否與 CSDI 網站標示一致，建議重新下載完整 .zip 後再匯入。'
+        : '請從 CSDI 門戶重新下載，或改用「選擇資料夾」載入已成功解壓的內容。',
+      detail
+    );
   }
-  return makeIssue('error', 'TILE_LOAD_ERROR', targetName, 'Tile 解析或載入失敗', '載入「' + targetName + '」時發生異常。', '請檢查是否缺 .mtl 或貼圖，或略過此 Tile 繼續瀏覽。', detail);
+  return makeIssue('error', 'TILE_LOAD_ERROR', targetName, 'Tile 解析或載入失敗', '載入「' + targetName + '」' + sizeNote + ' 時發生異常。', '請檢查是否缺 .mtl 或貼圖，或略過此 Tile 繼續瀏覽。', detail);
 }
 
 function readViaFileReader(file) {
@@ -1616,8 +1670,12 @@ function unloadTileAsset(tab, tileId) {
 
 function disposeTabResources(tab) {
   for (const tid of Array.from(tab.loadedAssets.keys())) unloadTileAsset(tab, tid);
+  if (tab.zipReader && typeof tab.zipReader.close === 'function') {
+    try { tab.zipReader.close(); } catch {}
+  }
   if (tab.rootGroup) tab.rootGroup.clear();
-  tab.rootGroup = null; tab.modelObject = null; tab.source = null; tab.zip = null; tab.tiles = [];
+  tab.rootGroup = null; tab.modelObject = null; tab.source = null; tab.zip = null; tab.zipReader = null;
+  tab.zipEngine = 'zip.js'; tab.archiveBytes = 0; tab.isZip64 = false; tab.tiles = [];
 }
 
 function recalcTabStats(tab) {
@@ -1861,6 +1919,39 @@ function makeZipSource(zip, entries) {
   };
 }
 
+function makeZipJsSource(entriesMap, entries, ctx) {
+  const wrapErr = (err, label) => {
+    if (err && err.name === 'AbortError') return err;
+    if (isPermissionErr(err)) return makeStageErr('file-read', err, [label], ctx);
+    return makeStageErr('unzip', err, [label], ctx);
+  };
+  return {
+    kind: 'zip',
+    entries,
+    hasFile: p => entriesMap.has(p),
+    readText: async p => {
+      const entry = entriesMap.get(p);
+      if (!entry) throw new Error('Entry not found in ZIP: ' + p);
+      try {
+        return await entry.getData(new TextWriter('utf-8'), { useWebWorkers: false });
+      } catch (err) {
+        throw wrapErr(err, 'zip.js getData(Text)');
+      }
+    },
+    readBlob: async (p, mime) => {
+      const entry = entriesMap.get(p);
+      if (!entry) throw new Error('Entry not found in ZIP: ' + p);
+      try {
+        const raw = await entry.getData(new BlobWriter(mime), { useWebWorkers: false });
+        return raw.type ? raw : new Blob([raw], { type: mime });
+      } catch (err) {
+        throw wrapErr(err, 'zip.js getData(Blob)');
+      }
+    },
+    getStream: null,
+  };
+}
+
 function makeFolderSource(validFiles) {
   const fileMap = new Map();
   const entries = [];
@@ -1907,9 +1998,19 @@ async function indexAndLoadSource(tab, source, skippedCount, initialLoadLimit) {
 
   const totalSkipped = skippedCount + (indexed.skipped || 0);
   const totalArchiveBytes = indexed.valid.reduce((s, e) => s + (e.size || 0), 0);
+  const isStreamingZip = tab.zipEngine === 'zip.js' || tab.zipEngine === 'url';
   const memLimit = ((mem || 8) <= 4 ? 120 : 250) * 1024 * 1024;
-  if (totalArchiveBytes > memLimit) {
+  if (!isStreamingZip && totalArchiveBytes > memLimit) {
     tab.issues.push(makeIssue('warning', 'OUT_OF_MEMORY', tab.fileName, '檔案體積較大（記憶體風險）', '總大小約 ' + Math.round(totalArchiveBytes / 1048576) + ' MB。', '建議切換至 Power Save 模式，並先用「快速預覽」檢查頂點面數再逐個載入 Tile。'));
+  } else if (isStreamingZip && tab.archiveBytes > 0) {
+    tab.issues.push(makeIssue(
+      'info',
+      'UNMATCHED_ASSET',
+      tab.fileName,
+      tab.isZip64 ? '已啟用 ZIP64 串流按需索引（>2GB 安全模式）' : '已啟用串流按需索引（僅載入點擊之 Tile）',
+      '檔案大小：' + fmtBytes(tab.archiveBytes) + '｜ZIP64：' + (tab.isZip64 ? '已啟用（64-bit 偏移量）' : '標準 32-bit') + '｜引擎：' + tab.zipEngine + '。匯入時僅讀取 Central Directory 目錄，唔會一次過解壓全部檔案入 RAM。',
+      '可於右側 Tiles 清單按需載入或卸載個別 Tile，節省裝置記憶體。'
+    ));
   }
   if (totalSkipped > 0) {
     tab.issues.push(makeIssue('info', 'UNMATCHED_ASSET', tab.fileName, '已自動略過 ' + totalSkipped + ' 個系統／快取檔', '背景索引已自動忽略 .trashed-*、__MACOSX/、._*、.DS_Store 同縮圖快取。', '只保留有效嘅 .obj、.mtl 及貼圖檔參與排序與按需載入。'));
@@ -1927,8 +2028,8 @@ async function indexAndLoadSource(tab, source, skippedCount, initialLoadLimit) {
   tab.modelObject = new THREE.Group();
   tab.rootGroup.add(tab.modelObject);
 
-  // When a ZIP/folder contains multiple subfolders (e.g. 11-SE-20A-1..20), only decompress the first tile payload upfront!
-  const multiSubfolder = countUniqueObjFolders(tab.tiles) > 1;
+  // When a ZIP/folder contains multiple subfolders or >=512MB / ZIP64 archive, only decompress the first tile payload upfront!
+  const multiSubfolder = countUniqueObjFolders(tab.tiles) > 1 || tab.isZip64 || tab.archiveBytes >= JSZIP_LEGACY_MAX_BYTES;
   const effectiveLimit = (initialLoadLimit !== undefined) ? initialLoadLimit : (multiSubfolder ? 1 : 8);
   const targetCount = Math.min(tab.tiles.length, Math.max(1, effectiveLimit));
 
@@ -1943,9 +2044,9 @@ async function indexAndLoadSource(tab, source, skippedCount, initialLoadLimit) {
       tab.failedIds.delete(curTile.id);
       loadedCount++;
     } catch (tileErr) {
-      if (source.kind === 'folder' && isPermissionErr(tileErr) && loadedCount === 0) throw tileErr;
+      if (isPermissionErr(tileErr) && loadedCount === 0) throw tileErr;
       tab.failedIds.add(curTile.id);
-      const ci = classifyErr(tileErr, curTile.objName, 'tile-load');
+      const ci = classifyErr(tileErr, curTile.objName, 'tile-load', { fileSizeBytes: tab.archiveBytes, isZip64: tab.isZip64, engine: tab.zipEngine });
       ci.tileId = curTile.id;
       tab.issues.push(ci);
       if (targetCount > 1) loadedCount++;
@@ -1971,10 +2072,14 @@ async function indexAndLoadSource(tab, source, skippedCount, initialLoadLimit) {
 }
 
 async function handleZipBufferForTab(tab, buffer, archiveName, initialLoadLimit) {
-  tab.step = 'Indexing ZIP entries...'; tab.progress = 15; renderUI();
+  const ctx = { fileSizeBytes: buffer.byteLength, isZip64: buffer.byteLength >= ZIP64_BOUNDARY_BYTES, engine: 'jszip' };
+  tab.zipEngine = 'jszip';
+  tab.archiveBytes = buffer.byteLength;
+  tab.isZip64 = ctx.isZip64;
+  tab.step = 'Indexing ZIP entries (JSZip fallback)...'; tab.progress = 15; renderUI();
   let zip;
   try { zip = await JSZip.loadAsync(buffer); }
-  catch (unzipErr) { throw makeStageErr('unzip', unzipErr, ['JSZip.loadAsync']); }
+  catch (unzipErr) { throw makeStageErr('unzip', unzipErr, ['JSZip.loadAsync'], ctx); }
   tab.zip = zip;
   const entries = [];
   let skipped = 0;
@@ -1987,14 +2092,79 @@ async function handleZipBufferForTab(tab, buffer, archiveName, initialLoadLimit)
   await indexAndLoadSource(tab, makeZipSource(zip, entries), skipped, initialLoadLimit);
 }
 
+async function indexZipWithBlobReader(tab, blob, archiveName, initialLoadLimit, engineHint) {
+  const fileSizeBytes = Number.isFinite(blob.size) ? blob.size : 0;
+  const likelyZip64 = fileSizeBytes >= ZIP64_BOUNDARY_BYTES;
+  const ctx = { fileSizeBytes, isZip64: likelyZip64, engine: engineHint || 'zip.js' };
+  if (fileSizeBytes === 0) {
+    throw makeStageErr('file-read', new Error('Selected file is empty (0 bytes).'), ['size=0'], ctx);
+  }
+  tab.archiveBytes = fileSizeBytes;
+  tab.isZip64 = likelyZip64;
+  tab.zipEngine = engineHint || 'zip.js';
+  tab.step = 'Scanning Central Directory (' + fmtBytes(fileSizeBytes) + (likelyZip64 ? ' · ZIP64' : '') + ')...';
+  tab.progress = 8;
+  renderUI();
+
+  const reader = new ZipReader(new BlobReader(blob), { useWebWorkers: false });
+  let rawEntries;
+  try {
+    rawEntries = await reader.getEntries();
+  } catch (err) {
+    try { await reader.close(); } catch {}
+    if (isPermissionErr(err)) {
+      throw makeStageErr('file-read', err, ['zip.js BlobReader.getEntries (權限檢查)'], ctx);
+    }
+    const msg = getErrMsg(err);
+    if (fileSizeBytes <= JSZIP_LEGACY_MAX_BYTES && !isZipTruncErr(msg) && !isZip64LimitErr(msg) && typeof window.JSZip === 'function') {
+      const buf = await blob.arrayBuffer();
+      await handleZipBufferForTab(tab, buf, archiveName, initialLoadLimit);
+      return;
+    }
+    throw makeStageErr('unzip', err, ['zip.js BlobReader.getEntries (ZIP64)'], ctx);
+  }
+
+  let detectedZip64 = likelyZip64;
+  const entriesMap = new Map();
+  const entries = [];
+  let skipped = 0;
+  for (let i = 0; i < rawEntries.length; i++) {
+    const entry = rawEntries[i];
+    if (!detectedZip64 && (entry.zip64 || entry.offset >= 0xffffffff || (entry.uncompressedSize || 0) >= 0xffffffff || (entry.compressedSize || 0) >= 0xffffffff)) {
+      detectedZip64 = true;
+    }
+    if (entry.directory) continue;
+    const p = entry.filename;
+    if (isJunkAssetPath(p) || !isSupportedAssetPath(p)) { skipped++; continue; }
+    entriesMap.set(p, entry);
+    const sz = (typeof entry.uncompressedSize === 'number' && entry.uncompressedSize >= 0) ? entry.uncompressedSize : ((typeof entry.compressedSize === 'number' && entry.compressedSize >= 0) ? entry.compressedSize : 0);
+    entries.push({ path: p, size: sz });
+  }
+
+  tab.zipReader = reader;
+  tab.isZip64 = detectedZip64;
+  tab.archiveBytes = fileSizeBytes;
+  const finalCtx = { fileSizeBytes, isZip64: detectedZip64, engine: tab.zipEngine };
+  try {
+    await indexAndLoadSource(tab, makeZipJsSource(entriesMap, entries, finalCtx), skipped, initialLoadLimit);
+  } catch (err) {
+    try { await reader.close(); } catch {}
+    tab.zipReader = null;
+    throw err;
+  }
+}
+
 async function handleZipFileForTab(tab, file, initialLoadLimit) {
   disposeTabResources(tab);
   tab.sourceKind = 'zip';
   tab.sourceMeta = buildSourceMetaFromFile(file);
   tab.fileName = file.name;
+  tab.archiveBytes = file.size || 0;
+  tab.isZip64 = (file.size || 0) >= ZIP64_BOUNDARY_BYTES;
+  tab.zipEngine = 'zip.js';
   tab.archiveId = parseTileId(file.name);
   tab.title = (tab.archiveId.kind === 'sheet' || tab.archiveId.kind === 'coord') ? tab.archiveId.label : (file.name.replace(/\\.zip$/i, '').slice(0, 20) || 'Tile');
-  tab.status = 'loading'; tab.progress = 4; tab.step = 'Queued for extraction...'; tab.error = '';
+  tab.status = 'loading'; tab.progress = 4; tab.step = 'Scanning Central Directory (' + fmtBytes(file.size || 0) + (tab.isZip64 ? ' · ZIP64' : '') + ')...'; tab.error = '';
   renderUI();
   scheduleSaveSession();
 
@@ -2003,16 +2173,33 @@ async function handleZipFileForTab(tab, file, initialLoadLimit) {
     isCurrentlyLoading = true;
     renderer.setPixelRatio(getThrottleConfig().loadDpr);
     try {
-      tab.step = 'Reading local file...'; tab.progress = 5; renderUI();
-      const buffer = await readLocalFileWithFallback(file, (pct) => {
-        tab.step = 'Reading file chunks (' + pct + '%)';
-        tab.progress = 5 + Math.round(pct * 0.08);
-        renderUI();
-      });
-      await handleZipBufferForTab(tab, buffer, file.name, initialLoadLimit);
+      const ctx = { fileSizeBytes: file.size || 0, isZip64: (file.size || 0) >= ZIP64_BOUNDARY_BYTES, engine: 'zip.js' };
+      if (!file || file.size === 0) {
+        throw makeStageErr('file-read', new Error('Selected file is empty (0 bytes).'), ['size=0'], ctx);
+      }
+      if (typeof file.slice === 'function') {
+        try {
+          await file.slice(0, Math.min(4, file.size)).arrayBuffer();
+        } catch (probeErr) {
+          if (isPermissionErr(probeErr)) {
+            throw makeStageErr('file-read', probeErr, ['file.slice() 權限檢查'], ctx);
+          }
+          if (file.size <= 64 * 1024 * 1024) {
+            const buffer = await readLocalFileWithFallback(file, (pct) => {
+              tab.step = 'Reading file chunks (' + pct + '%)';
+              tab.progress = 5 + Math.round(pct * 0.08);
+              renderUI();
+            });
+            await handleZipBufferForTab(tab, buffer, file.name, initialLoadLimit);
+            return;
+          }
+          throw makeStageErr('file-read', probeErr, ['file.slice() 大檔分段讀取檢查'], ctx);
+        }
+      }
+      await indexZipWithBlobReader(tab, file, file.name, initialLoadLimit, 'zip.js');
     } catch (err) {
       disposeTabResources(tab);
-      const ci = classifyErr(err, file.name, 'file-read');
+      const ci = classifyErr(err, file.name, 'file-read', { fileSizeBytes: file.size || 0, isZip64: (file.size || 0) >= ZIP64_BOUNDARY_BYTES, engine: 'zip.js' });
       tab.fatalIssue = ci;
       tab.issues = [...(tab.issues || []), ci];
       tab.status = 'error'; tab.error = ci.reason;
@@ -2030,7 +2217,10 @@ async function handleFolderFilesForTab(tab, fileList, folderLabel) {
   const { valid, skipped, rootName } = filterFolderFiles(fileList);
   const label = folderLabel || rootName || 'Local Folder';
   tab.sourceKind = 'folder';
+  tab.zipEngine = 'folder';
   tab.sourceMeta = buildSourceMetaFromFolder(valid.map(v => v.file), label);
+  tab.archiveBytes = tab.sourceMeta.sizeBytes || 0;
+  tab.isZip64 = false;
   tab.fileName = label;
   tab.archiveId = parseTileId(label);
   tab.title = (tab.archiveId.kind === 'sheet' || tab.archiveId.kind === 'coord') ? tab.archiveId.label : label.slice(0, 20);
@@ -2063,6 +2253,7 @@ async function handleZipUrlForTab(tab, url, titleHint) {
   disposeTabResources(tab);
   const name = titleHint || decodeURIComponent((url.split('?')[0].split('/').pop() || 'shared-map.zip').trim()) || 'shared-map.zip';
   tab.sourceKind = 'url';
+  tab.zipEngine = 'url';
   tab.fileName = name;
   tab.archiveId = parseTileId(name);
   tab.title = (tab.archiveId.kind === 'sheet' || tab.archiveId.kind === 'coord') ? tab.archiveId.label : name.replace(/\\.zip$/i, '').slice(0, 20);
@@ -2076,8 +2267,8 @@ async function handleZipUrlForTab(tab, url, titleHint) {
     try {
       const res = await fetch(url);
       if (!res.ok) throw makeStageErr('file-read', new Error('HTTP ' + res.status + ' ' + res.statusText + ' (' + url + ')'), ['fetch()']);
-      const buffer = await res.arrayBuffer();
-      await handleZipBufferForTab(tab, buffer, name, 1);
+      const blob = await res.blob();
+      await indexZipWithBlobReader(tab, blob, name, 1, 'url');
     } catch (err) {
       disposeTabResources(tab);
       const ci = classifyErr(err, name, 'file-read');
@@ -2136,7 +2327,8 @@ function updateTelemetryUI() {
   const t = getActiveTab();
   const stats = document.getElementById('model-stats-lbl');
   if (t && t.status === 'ready') {
-    stats.textContent = 'Vertices: ' + t.vertices.toLocaleString() + ' · Est. Mem: ' + fmtBytes(t.memBytes) + ' · Tiles: ' + t.loadedAssets.size + '/' + t.tiles.length;
+    const sizePart = t.archiveBytes > 0 ? (fmtBytes(t.archiveBytes) + (t.isZip64 ? ' · ZIP64' : '') + ' · ') : '';
+    stats.textContent = sizePart + 'Vertices: ' + t.vertices.toLocaleString() + ' · Est. Mem: ' + fmtBytes(t.memBytes) + ' · Tiles: ' + t.loadedAssets.size + '/' + t.tiles.length;
   } else if (t && t.status === 'restored') {
     stats.textContent = '已還原紀錄：' + ((t.sourceMeta && t.sourceMeta.name) || t.fileName || t.title) + '（請重新授權掛載）';
   } else {
@@ -2180,7 +2372,11 @@ function renderDrawer(tab) {
   if (!tab.drawerOpen) return;
 
   document.getElementById('drawer-title').textContent = (isRestored ? '上次書籤' : 'Tiles') + ' (' + loadedCount + '/' + totalCount + ')';
-  document.getElementById('drawer-sub').textContent = (tab.archiveId ? tab.archiveId.label + ' · ' : '') + tab.fileName;
+  document.getElementById('drawer-sub').textContent =
+    (tab.archiveId ? tab.archiveId.label + ' · ' : '') +
+    tab.fileName +
+    (tab.archiveBytes > 0 ? (' · ' + fmtBytes(tab.archiveBytes)) : '') +
+    (tab.isZip64 ? ' · ZIP64' : '');
 
   const tTabBtn = document.getElementById('drawer-tab-tiles');
   const lTabBtn = document.getElementById('drawer-tab-log');
@@ -2312,7 +2508,7 @@ function renderDrawer(tab) {
       prevBtn.onclick = async () => {
         tab.previewingIds[tile.id] = true; renderDrawer(tab);
         try { await quickPreviewTileForTab(tab, tile); }
-        catch (err) { const ci = classifyErr(err, tile.objName, 'tile-load'); ci.tileId = tile.id; tab.issues.push(ci); }
+        catch (err) { const ci = classifyErr(err, tile.objName, 'tile-load', { fileSizeBytes: tab.archiveBytes, isZip64: tab.isZip64, engine: tab.zipEngine }); ci.tileId = tile.id; tab.issues.push(ci); }
         finally { delete tab.previewingIds[tile.id]; renderUI(); }
       };
       actions.appendChild(prevBtn);
@@ -2321,7 +2517,7 @@ function renderDrawer(tab) {
     jumpBtn.onclick = async () => {
       if (!tab.loadedAssets.has(tile.id)) {
         try { await enqueueZipTask(() => loadSingleTileForTab(tab, tile)); tab.failedIds.delete(tile.id); }
-        catch (err) { tab.failedIds.add(tile.id); const ci = classifyErr(err, tile.objName, 'tile-load'); ci.tileId = tile.id; tab.issues.push(ci); }
+        catch (err) { tab.failedIds.add(tile.id); const ci = classifyErr(err, tile.objName, 'tile-load', { fileSizeBytes: tab.archiveBytes, isZip64: tab.isZip64, engine: tab.zipEngine }); ci.tileId = tile.id; tab.issues.push(ci); }
         renderUI();
       }
       focusOnTile(tab, tile);
@@ -2333,7 +2529,7 @@ function renderDrawer(tab) {
       if (loaded) { unloadTileAsset(tab, tile.id); requestRender(); renderUI(); scheduleSaveSession(); }
       else {
         try { await enqueueZipTask(() => loadSingleTileForTab(tab, tile)); tab.failedIds.delete(tile.id); }
-        catch (err) { tab.failedIds.add(tile.id); const ci = classifyErr(err, tile.objName, 'tile-load'); ci.tileId = tile.id; tab.issues.push(ci); }
+        catch (err) { tab.failedIds.add(tile.id); const ci = classifyErr(err, tile.objName, 'tile-load', { fileSizeBytes: tab.archiveBytes, isZip64: tab.isZip64, engine: tab.zipEngine }); ci.tileId = tile.id; tab.issues.push(ci); }
         requestRender(); renderUI(); scheduleSaveSession();
       }
     };
@@ -2426,7 +2622,8 @@ function renderUI() {
   if (t && t.status === 'error') {
     const fi = t.fatalIssue;
     document.getElementById('fatal-title').textContent = fi ? fi.title : '無法載入 ZIP 壓縮檔';
-    document.getElementById('fatal-target').textContent = '對象：' + (fi ? fi.tileName : (t.fileName || t.title));
+    const szTxt = t.archiveBytes > 0 ? (' · ' + fmtBytes(t.archiveBytes) + (t.isZip64 ? ' · ZIP64' : '')) : '';
+    document.getElementById('fatal-target').textContent = '對象：' + (fi ? fi.tileName : (t.fileName || t.title)) + szTxt;
     document.getElementById('fatal-reason').textContent = '原因：' + (fi ? fi.reason : t.error);
     document.getElementById('fatal-suggestion').textContent = fi ? ('建議處理：' + fi.suggestion) : '';
     const dEl = document.getElementById('fatal-detail');
@@ -2489,7 +2686,7 @@ document.getElementById('load-all-tiles-btn').onclick = async () => {
   for (const tile of t.tiles) {
     if (!t.loadedAssets.has(tile.id)) {
       try { await enqueueZipTask(() => loadSingleTileForTab(t, tile)); t.failedIds.delete(tile.id); }
-      catch (err) { t.failedIds.add(tile.id); const ci = classifyErr(err, tile.objName, 'tile-load'); ci.tileId = tile.id; t.issues.push(ci); }
+      catch (err) { t.failedIds.add(tile.id); const ci = classifyErr(err, tile.objName, 'tile-load', { fileSizeBytes: t.archiveBytes, isZip64: t.isZip64, engine: t.zipEngine }); ci.tileId = tile.id; t.issues.push(ci); }
     }
   }
   requestRender(); renderUI(); scheduleSaveSession();

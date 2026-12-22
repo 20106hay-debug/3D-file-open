@@ -67,6 +67,10 @@ export function estimateMemoryBytes(
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
+  const gb = bytes / (1024 * 1024 * 1024);
+  if (gb >= 1) {
+    return `${gb.toFixed(gb >= 100 ? 0 : 2)} GB`;
+  }
   const mb = bytes / (1024 * 1024);
   if (mb < 0.1) {
     return `${Math.max(1, Math.round(bytes / 1024))} KB`;

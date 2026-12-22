@@ -40,6 +40,8 @@ interface TileDrawerProps {
   onClose: () => void;
   archiveFileName: string | null;
   archiveId: ParsedTileIdentifier | null;
+  archiveBytes?: number;
+  isZip64?: boolean;
   tiles: TileGroup[];
   sortMode: TileSortMode;
   onSortModeChange: (mode: TileSortMode) => void;
@@ -80,6 +82,8 @@ export function TileDrawer({
   onClose,
   archiveFileName,
   archiveId,
+  archiveBytes,
+  isZip64,
   tiles,
   sortMode,
   onSortModeChange,
@@ -186,7 +190,10 @@ export function TileDrawer({
               <div className="mt-0.5 text-[11px] text-slate-400 font-mono-tabular truncate">
                 {archiveId ? `${archiveId.label} · ` : ''}
                 {archiveFileName}
-                {totalBytes > 0 ? ` · ${formatBytes(totalBytes)}` : ''}
+                {(archiveBytes && archiveBytes > 0) || totalBytes > 0
+                  ? ` · ${formatBytes(archiveBytes && archiveBytes > 0 ? archiveBytes : totalBytes)}`
+                  : ''}
+                {isZip64 ? ' · ZIP64' : ''}
               </div>
             )}
           </div>

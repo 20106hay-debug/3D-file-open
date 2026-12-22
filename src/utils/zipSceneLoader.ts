@@ -1,9 +1,18 @@
 import * as THREE from 'three';
 import JSZip from 'jszip';
+import {
+  BlobReader,
+  BlobWriter,
+  TextWriter,
+  ZipReader,
+  configure as configureZipJs,
+  type Entry,
+  type FileEntry,
+} from '@zip.js/zip.js';
 import { MTLLoader } from 'three/examples/jsm/loaders/MTLLoader.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { normalizeMtlTexturePaths, TextureUrlRegistry } from './mtlPathResolver';
-import { computeAlignmentPlan, estimateMemoryBytes, type TextureDimension } from './sceneMath';
+import { computeAlignmentPlan, estimateMemoryBytes, formatBytes, type TextureDimension } from './sceneMath';
 import {
   extractReferencedTexturesFromMtl,
   groupArchiveEntriesByTile,
@@ -16,7 +25,12 @@ import {
   classifyRuntimeError,
   createDiagnosticIssue,
   detectArchiveDiagnostics,
+  extractErrorMessage,
   isFilePermissionError,
+  isZip64OrOffsetLimitError,
+  isZipSignatureOrCorruptionError,
+  isZipTruncatedError,
+  type RuntimeArchiveContext,
   type TileDiagnosticIssue,
 } from './tileDiagnostics';
 import type { ThrottleConfig } from './deviceProfiler';
@@ -59,11 +73,24 @@ export interface LoadedTileAsset {
   issues: TileDiagnosticIssue[];
 }
 
+// Use native DecompressionStream / inline deflate without external worker scripts so
+// subpath deployments, strict CSP, and standalone HTML work reliably out-of-the-box.
+configureZipJs({ useWebWorkers: false });
+
+export const JSZIP_LEGACY_FALLBACK_MAX_BYTES = 512 * 1024 * 1024; // 512 MB cap for legacy JSZip fallback
+export const ZIP64_BOUNDARY_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB (32-bit signed offset limit)
+
+export type ZipEngineKind = 'zip.js' | 'jszip' | 'folder' | 'url';
+
 export interface LoadedModelBundle {
   rootGroup: THREE.Group;
   modelObject: THREE.Object3D;
   source: ArchiveDataSource;
   zip: JSZip | null;
+  zipReader: ZipReader<unknown> | null;
+  zipEngine: ZipEngineKind;
+  archiveBytes: number;
+  isZip64: boolean;
   grouped: GroupedArchiveResult;
   assetMaps: FlatAssetMaps;
   quickStatsByTileId: Map<string, ObjQuickStats>;
@@ -293,6 +320,11 @@ export function disposeModelBundle(bundle: LoadedModelBundle | null | undefined)
   for (const tileId of Array.from(bundle.loadedTiles.keys())) {
     disposeLoadedTile(bundle, tileId);
   }
+  if (bundle.zipReader) {
+    bundle.zipReader.close().catch(() => {});
+    bundle.zipReader = null;
+  }
+  bundle.zip = null;
   bundle.rootGroup.clear();
   bundle.modelObject.clear();
 }
@@ -475,6 +507,54 @@ type ExtendedArchiveSource = ArchiveDataSource & {
   getStream?: (path: string) => ReadableStream<Uint8Array> | null;
 };
 
+function wrapZipEntryReadError(
+  err: unknown,
+  attemptLabel: string,
+  ctx: RuntimeArchiveContext,
+): Error {
+  if ((err as Error)?.name === 'AbortError') return err as Error;
+  if (isFilePermissionError(err)) {
+    return new ZipStageError('file-read', err, [attemptLabel], ctx);
+  }
+  const msg = extractErrorMessage(err);
+  if (isZip64OrOffsetLimitError(msg) || isZipSignatureOrCorruptionError(msg)) {
+    return new ZipStageError('unzip', err, [attemptLabel], ctx);
+  }
+  return err instanceof Error ? err : new Error(msg);
+}
+
+function createZipJsArchiveSource(
+  entriesMap: Map<string, FileEntry>,
+  entries: ArchiveEntryMeta[],
+  archiveCtx: RuntimeArchiveContext,
+): ExtendedArchiveSource {
+  return {
+    kind: 'zip',
+    entries,
+    hasFile: (path) => entriesMap.has(path),
+    readText: async (path) => {
+      const entry = entriesMap.get(path);
+      if (!entry) throw new Error(`Entry not found in ZIP: ${path}`);
+      try {
+        return await entry.getData(new TextWriter());
+      } catch (err) {
+        throw wrapZipEntryReadError(err, 'zip.js entry.getData(TextWriter)', archiveCtx);
+      }
+    },
+    readBlob: async (path, fallbackMime) => {
+      const entry = entriesMap.get(path);
+      if (!entry) throw new Error(`Entry not found in ZIP: ${path}`);
+      const mime = fallbackMime || mimeTypeForPath(path);
+      try {
+        const blob = await entry.getData(new BlobWriter(mime));
+        return blob.type ? blob : new Blob([blob], { type: mime });
+      } catch (err) {
+        throw wrapZipEntryReadError(err, 'zip.js entry.getData(BlobWriter)', archiveCtx);
+      }
+    },
+  };
+}
+
 function createZipArchiveSource(zip: JSZip, entries: ArchiveEntryMeta[]): ExtendedArchiveSource {
   return {
     kind: 'zip',
@@ -530,13 +610,21 @@ function createFolderArchiveSource(
   };
 }
 
+interface BundleBuildMeta {
+  zipReader?: ZipReader<unknown> | null;
+  zipEngine: ZipEngineKind;
+  archiveBytes: number;
+  isZip64: boolean;
+}
+
 async function buildBundleFromSource(
   source: ArchiveDataSource,
   zip: JSZip | null,
   archiveName: string,
   skippedJunkCount: number,
   onProgress: (update: LoadProgressUpdate) => void,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  meta: BundleBuildMeta,
 ): Promise<LoadedModelBundle> {
   if (signal?.aborted) {
     throw new DOMException('Loading cancelled', 'AbortError');
@@ -564,8 +652,31 @@ async function buildBundleFromSource(
   const issues = detectArchiveDiagnostics(
     grouped,
     undefined,
-    { totalUncompressedBytes, deviceMemoryGb },
+    {
+      totalUncompressedBytes,
+      deviceMemoryGb,
+      isStreamingZip: meta.zipEngine === 'zip.js',
+      archiveFileBytes: meta.archiveBytes,
+      isZip64: meta.isZip64,
+    },
   );
+
+  if (meta.zipEngine === 'zip.js' || meta.zipEngine === 'jszip') {
+    issues.push(
+      createDiagnosticIssue({
+        severity: 'info',
+        code: 'UNMATCHED_ASSET',
+        tileName: archiveName,
+        title: meta.isZip64
+          ? '已啟用 ZIP64 串流按需索引（>2GB 安全模式）'
+          : '已啟用串流按需索引（僅載入點擊之 Tile）',
+        reason: `檔案大小：${formatBytes(meta.archiveBytes)}｜ZIP64：${
+          meta.isZip64 ? '已啟用（64-bit 偏移量）' : '標準 32-bit'
+        }｜引擎：${meta.zipEngine}。匯入時僅讀取 Central Directory 目錄，唔會一次過解壓全部檔案入 RAM。`,
+        suggestion: '可於右側 Tiles 清單按需載入或卸載個別 Tile，節省裝置記憶體。',
+      }),
+    );
+  }
 
   if (totalSkipped > 0) {
     issues.push(
@@ -589,6 +700,10 @@ async function buildBundleFromSource(
     modelObject,
     source,
     zip,
+    zipReader: meta.zipReader ?? null,
+    zipEngine: meta.zipEngine,
+    archiveBytes: meta.archiveBytes,
+    isZip64: meta.isZip64,
     grouped,
     assetMaps,
     quickStatsByTileId: new Map(),
@@ -619,13 +734,19 @@ async function indexCsdiZipFromBuffer(
     throw new DOMException('Loading cancelled', 'AbortError');
   }
 
-  onProgress({ percent: 15, step: 'Indexing archive entries & tile IDs' });
+  const archiveCtx: RuntimeArchiveContext = {
+    fileSizeBytes: buffer.byteLength,
+    isZip64: buffer.byteLength >= ZIP64_BOUNDARY_BYTES,
+    engine: 'jszip',
+  };
+
+  onProgress({ percent: 15, step: 'Indexing archive entries (JSZip fallback)' });
   let zip: JSZip;
   try {
     zip = await JSZip.loadAsync(buffer);
   } catch (err) {
     if ((err as Error)?.name === 'AbortError') throw err;
-    throw new ZipStageError('unzip', err, ['JSZip.loadAsync']);
+    throw new ZipStageError('unzip', err, ['JSZip.loadAsync'], archiveCtx);
   }
   if (signal?.aborted) {
     throw new DOMException('Loading cancelled', 'AbortError');
@@ -644,21 +765,165 @@ async function indexCsdiZipFromBuffer(
   }
 
   const source = createZipArchiveSource(zip, entries);
-  return buildBundleFromSource(source, zip, archiveName, skippedJunkCount, onProgress, signal);
+  return buildBundleFromSource(source, zip, archiveName, skippedJunkCount, onProgress, signal, {
+    zipEngine: 'jszip',
+    archiveBytes: buffer.byteLength,
+    isZip64: buffer.byteLength >= ZIP64_BOUNDARY_BYTES,
+  });
+}
+
+async function probeLocalFileAccess(file: Blob, fileSizeBytes: number): Promise<void> {
+  if (typeof file.slice !== 'function' || fileSizeBytes <= 0) return;
+  const headerSlice = file.slice(0, Math.min(4, fileSizeBytes));
+  await headerSlice.arrayBuffer();
+}
+
+export async function indexCsdiZipWithBlobReader(
+  blob: Blob,
+  archiveName: string,
+  onProgress: (update: LoadProgressUpdate) => void,
+  signal?: AbortSignal,
+  archiveEngineHint: ZipEngineKind = 'zip.js',
+): Promise<LoadedModelBundle> {
+  if (signal?.aborted) {
+    throw new DOMException('Loading cancelled', 'AbortError');
+  }
+
+  const fileSizeBytes = Number.isFinite(blob.size) ? blob.size : 0;
+  const likelyZip64 = fileSizeBytes >= ZIP64_BOUNDARY_BYTES;
+  const baseCtx: RuntimeArchiveContext = {
+    fileSizeBytes,
+    isZip64: likelyZip64,
+    engine: 'zip.js',
+  };
+
+  if (fileSizeBytes === 0) {
+    throw new ZipStageError('file-read', new Error('Selected file is empty (0 bytes).'), ['size=0'], baseCtx);
+  }
+
+  onProgress({
+    percent: 8,
+    step: `Scanning Central Directory (${formatBytes(fileSizeBytes)}${likelyZip64 ? ' · ZIP64' : ''})`,
+  });
+
+  const reader = new ZipReader(new BlobReader(blob), { useWebWorkers: false });
+  let rawEntries: Entry[];
+  try {
+    rawEntries = await reader.getEntries({ signal });
+  } catch (err) {
+    await reader.close().catch(() => {});
+    if ((err as Error)?.name === 'AbortError') throw err;
+    if (isFilePermissionError(err)) {
+      throw new ZipStageError('file-read', err, ['zip.js BlobReader.getEntries (權限檢查)'], baseCtx);
+    }
+    const msg = extractErrorMessage(err);
+    if (
+      fileSizeBytes <= JSZIP_LEGACY_FALLBACK_MAX_BYTES &&
+      !isZipTruncatedError(msg) &&
+      !isZip64OrOffsetLimitError(msg)
+    ) {
+      // Small-file legacy fallback for uncommon non-ZIP64 quirks
+      const buf = await blob.arrayBuffer();
+      return indexCsdiZipFromBuffer(buf, archiveName, onProgress, signal);
+    }
+    throw new ZipStageError('unzip', err, ['zip.js BlobReader.getEntries (ZIP64)'], baseCtx);
+  }
+
+  if (signal?.aborted) {
+    await reader.close().catch(() => {});
+    throw new DOMException('Loading cancelled', 'AbortError');
+  }
+
+  let detectedZip64 = likelyZip64;
+  const entriesMap = new Map<string, FileEntry>();
+  const entries: ArchiveEntryMeta[] = [];
+  let skippedJunkCount = 0;
+
+  for (let i = 0; i < rawEntries.length; i++) {
+    const entry = rawEntries[i];
+    if (
+      !detectedZip64 &&
+      (entry.zip64 ||
+        entry.offset >= 0xffffffff ||
+        (entry.uncompressedSize ?? 0) >= 0xffffffff ||
+        (entry.compressedSize ?? 0) >= 0xffffffff)
+    ) {
+      detectedZip64 = true;
+    }
+    if (entry.directory) continue;
+    const p = entry.filename;
+    if (isJunkAssetPath(p) || !isSupportedAssetPath(p)) {
+      skippedJunkCount += 1;
+      continue;
+    }
+    entriesMap.set(p, entry as FileEntry);
+    const sz =
+      typeof entry.uncompressedSize === 'number' && entry.uncompressedSize >= 0
+        ? entry.uncompressedSize
+        : typeof entry.compressedSize === 'number' && entry.compressedSize >= 0
+          ? entry.compressedSize
+          : 0;
+    entries.push({ path: p, sizeBytes: sz });
+  }
+
+  const finalCtx: RuntimeArchiveContext = {
+    fileSizeBytes,
+    isZip64: detectedZip64,
+    engine: 'zip.js',
+  };
+  const source = createZipJsArchiveSource(entriesMap, entries, finalCtx);
+
+  try {
+    return await buildBundleFromSource(source, null, archiveName, skippedJunkCount, onProgress, signal, {
+      zipReader: reader,
+      zipEngine: archiveEngineHint,
+      archiveBytes: fileSizeBytes,
+      isZip64: detectedZip64,
+    });
+  } catch (err) {
+    await reader.close().catch(() => {});
+    throw err;
+  }
 }
 
 /**
- * Indexes a ZIP archive and groups companion .mtl and texture assets under each
- * parsed/sorted .obj tile entry without decoding every tile upfront.
+ * Indexes a ZIP archive using @zip.js/zip.js BlobReader (streaming Central Directory only,
+ * supporting >2GB ZIP64 with 64-bit BigInt offsets) and groups companion assets under each
+ * parsed/sorted .obj tile entry without decompressing every tile upfront.
  */
 export async function indexCsdiZipArchive(
   file: File,
   onProgress: (update: LoadProgressUpdate) => void,
   signal?: AbortSignal,
 ): Promise<LoadedModelBundle> {
-  onProgress({ percent: 5, step: 'Reading ZIP archive' });
-  const buffer = await readLocalFileBytesWithFallback(file, onProgress, signal);
-  return indexCsdiZipFromBuffer(buffer, file.name, onProgress, signal);
+  const fileSizeBytes = Number.isFinite(file.size) ? file.size : 0;
+  const baseCtx: RuntimeArchiveContext = {
+    fileSizeBytes,
+    isZip64: fileSizeBytes >= ZIP64_BOUNDARY_BYTES,
+    engine: 'zip.js',
+  };
+
+  if (fileSizeBytes === 0) {
+    throw new ZipStageError('file-read', new Error('Selected file is empty (0 bytes).'), ['size=0'], baseCtx);
+  }
+
+  onProgress({ percent: 5, step: `Checking file access (${formatBytes(fileSizeBytes)})` });
+  try {
+    await probeLocalFileAccess(file, fileSizeBytes);
+  } catch (probeErr) {
+    if ((probeErr as Error)?.name === 'AbortError') throw probeErr;
+    if (isFilePermissionError(probeErr)) {
+      throw new ZipStageError('file-read', probeErr, ['file.slice() 權限檢查'], baseCtx);
+    }
+    // Only read full bytes via FileReader fallback for small files (<64 MB); large files must never load whole bytes into RAM
+    if (fileSizeBytes <= 64 * 1024 * 1024) {
+      const buffer = await readLocalFileBytesWithFallback(file, onProgress, signal);
+      return indexCsdiZipFromBuffer(buffer, file.name, onProgress, signal);
+    }
+    throw new ZipStageError('file-read', probeErr, ['file.slice() 大檔分段讀取檢查'], baseCtx);
+  }
+
+  return indexCsdiZipWithBlobReader(file, file.name, onProgress, signal, 'zip.js');
 }
 
 /**
@@ -680,8 +945,13 @@ export async function indexCsdiFolderArchive(
   if (valid.length === 0) {
     throw new Error('No .obj file found inside this folder.');
   }
+  const totalBytes = valid.reduce((sum, f) => sum + (f.file.size || 0), 0);
   const source = createFolderArchiveSource(valid, onProgress, signal);
-  return buildBundleFromSource(source, null, archiveName, skippedCount, onProgress, signal);
+  return buildBundleFromSource(source, null, archiveName, skippedCount, onProgress, signal, {
+    zipEngine: 'folder',
+    archiveBytes: totalBytes,
+    isZip64: false,
+  });
 }
 
 /**
@@ -1063,12 +1333,18 @@ async function loadInitialTiles(
       loadedCount += 1;
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') throw err;
-      if (bundle.source.kind === 'folder' && isFilePermissionError(err) && loadedCount === 0) {
+      if (isFilePermissionError(err) && loadedCount === 0) {
         disposeModelBundle(bundle);
         throw err;
       }
       bundle.failedTileIds.add(t.id);
-      bundle.issues.push(classifyRuntimeError(err, t.objName, 'tile-load'));
+      bundle.issues.push(
+        classifyRuntimeError(err, t.objName, 'tile-load', {
+          fileSizeBytes: bundle.archiveBytes,
+          isZip64: bundle.isZip64,
+          engine: bundle.zipEngine,
+        }),
+      );
       // When initialLoadLimit > 1, advance even on error; when === 1, keep trying next valid tile
       if (targetCount > 1) {
         loadedCount += 1;
@@ -1082,7 +1358,7 @@ async function loadInitialTiles(
 
 /**
  * Convenience loader that indexes the archive, groups & sorts all tiles by ID/coordinate,
- * and loads initial tiles (default up to 8 for user-picked ZIPs, or 1 for URL/Share launches).
+ * and loads initial tiles (default 1 for multi-subfolder or >=512MB/ZIP64 archives, up to 8 for small single-folder ZIPs).
  */
 export async function loadCsdiZipArchive(
   file: File,
@@ -1094,13 +1370,13 @@ export async function loadCsdiZipArchive(
   initialLoadLimit?: number,
 ): Promise<LoadedModelBundle> {
   const bundle = await indexCsdiZipArchive(file, onProgress, signal);
-  // Multi-subfolder ZIPs (e.g. 11-SE-20A-1 ~ 20): ONLY decompress the first/selected tile payload upfront
-  // and keep all other entries as lightweight metadata until clicked.
+  // Multi-subfolder or large (>=512MB / ZIP64) archives: ONLY decompress the first/selected tile payload upfront
+  // and keep all other entries as lightweight Central Directory metadata until clicked.
   const uniqueFolders = countUniqueObjFolders(bundle.grouped.tiles);
   const resolvedLimit =
     initialLoadLimit !== undefined
       ? initialLoadLimit
-      : uniqueFolders > 1
+      : uniqueFolders > 1 || bundle.isZip64 || bundle.archiveBytes >= JSZIP_LEGACY_FALLBACK_MAX_BYTES
         ? 1
         : Math.min(bundle.grouped.tiles.length, 8);
   return loadInitialTiles(
@@ -1142,7 +1418,7 @@ export async function loadCsdiFolderArchive(
 
 /**
  * Fetches a .zip archive from a URL (e.g. URL query param or Web Share Target link)
- * and loads only the first valid tile, leaving remaining tiles queued in the drawer.
+ * via BlobReader streaming and loads only the first valid tile, leaving remaining tiles queued in the drawer.
  */
 export async function loadCsdiZipFromUrl(
   url: string,
@@ -1160,14 +1436,15 @@ export async function loadCsdiZipFromUrl(
       'file-read',
       new Error(`HTTP ${res.status} ${res.statusText || 'Fetch failed'} (${url})`),
       ['fetch()'],
+      { engine: 'url' },
     );
   }
-  const buffer = await res.arrayBuffer();
+  const blob = await res.blob();
   const inferredName =
     titleHint ||
     decodeURIComponent((url.split('?')[0].split('/').pop() || 'shared-map.zip').trim()) ||
     'shared-map.zip';
-  const bundle = await indexCsdiZipFromBuffer(buffer, inferredName, onProgress, signal);
+  const bundle = await indexCsdiZipWithBlobReader(blob, inferredName, onProgress, signal, 'url');
   await loadInitialTiles(bundle, getThrottle, axisMode, maxAnisotropy, onProgress, signal, 1);
   return { bundle, archiveName: inferredName };
 }

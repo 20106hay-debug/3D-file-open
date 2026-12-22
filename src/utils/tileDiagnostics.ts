@@ -1,4 +1,5 @@
 import type { CompanionHintMap, GroupedArchiveResult } from './tileGrouping';
+import { formatBytes } from './sceneMath';
 
 export type IssueSeverity = 'error' | 'warning' | 'info';
 
@@ -9,6 +10,7 @@ export type IssueCode =
   | 'FILE_PICKER_DISABLED'
   | 'FILE_PICKER_TRIGGER_FAILED'
   | 'FOLDER_PICKER_UNSUPPORTED'
+  | 'ZIP64_UNSUPPORTED'
   | 'MISSING_MTL'
   | 'MISSING_TEXTURE'
   | 'ID_PARSE_FALLBACK'
@@ -47,6 +49,9 @@ export function createDiagnosticIssue(
 export interface ArchiveDiagnosticOptions {
   totalUncompressedBytes?: number;
   deviceMemoryGb?: number;
+  isStreamingZip?: boolean;
+  archiveFileBytes?: number;
+  isZip64?: boolean;
 }
 
 /**
@@ -65,16 +70,18 @@ export function detectArchiveDiagnostics(
   // Memory risk pre-check for mobile / large CSDI archives
   const highRiskThreshold = memGb <= 4 ? 120 * 1024 * 1024 : 250 * 1024 * 1024;
   if (totalBytes > highRiskThreshold) {
-    const mb = (totalBytes / (1024 * 1024)).toFixed(0);
+    const sizeLabel = formatBytes(totalBytes);
     issues.push(
       createDiagnosticIssue({
         severity: 'warning',
         code: 'OUT_OF_MEMORY',
         tileName: grouped.archiveId.label || 'ZIP Archive',
-        title: '壓縮檔體積較大（記憶體風險）',
-        reason: `解壓後總大小約 ${mb} MB，高於目前裝置（約 ${memGb} GB RAM）的建議門檻。`,
+        title: options?.isStreamingZip ? '大型封存檔（已啟用按需串流防爆 RAM）' : '壓縮檔體積較大（記憶體風險）',
+        reason: options?.isStreamingZip
+          ? `封存檔解壓後總計約 ${sizeLabel}（約 ${memGb} GB RAM 裝置）。系統已只讀取目錄，僅串流解壓目前查看嘅 Tile。`
+          : `解壓後總大小約 ${sizeLabel}，高於目前裝置（約 ${memGb} GB RAM）的建議門檻。`,
         suggestion:
-          '建議切換至「Power Save (Anti-Crash)」模式、逐個載入需要的 Tile，並先關閉其他分頁。',
+          '建議保持「Power Save (Anti-Crash)」模式、逐個載入需要的 Tile，並喺唔需要時卸載舊 Tile 或按「Keep Current」。',
       }),
     );
   }
@@ -204,16 +211,24 @@ export function detectArchiveDiagnostics(
 
 export type RuntimeErrorStage = 'file-read' | 'unzip' | 'index' | 'tile-load' | 'webgl';
 
+export interface RuntimeArchiveContext {
+  fileSizeBytes?: number;
+  isZip64?: boolean;
+  engine?: 'zip.js' | 'jszip' | 'folder' | 'url';
+}
+
 export class ZipStageError extends Error {
   readonly stage: RuntimeErrorStage;
   readonly originalName: string;
   readonly originalMessage: string;
   readonly attempts: string[];
+  readonly archiveContext?: RuntimeArchiveContext;
 
   constructor(
     stage: RuntimeErrorStage,
     originalError: unknown,
     attempts: string[] = [],
+    archiveContext?: RuntimeArchiveContext,
   ) {
     const oName = extractErrorName(originalError);
     const oMsg = extractErrorMessage(originalError);
@@ -223,6 +238,7 @@ export class ZipStageError extends Error {
     this.originalName = oName;
     this.originalMessage = oMsg;
     this.attempts = attempts;
+    this.archiveContext = archiveContext;
   }
 }
 
@@ -259,39 +275,87 @@ export function isFilePermissionError(err: unknown): boolean {
   );
 }
 
-export function isZipSignatureOrCorruptionError(rawMessage: string): boolean {
-  return /end of central directory|central directory|bad crc|crc|invalid zip|not a zip|bad zip|corrupted zip|corrupt|invalid signature|signature|compressed data|unexpected end of file|can't find end of central/i.test(
+export function isZip64OrOffsetLimitError(rawMessage: string): boolean {
+  return /asked index\s*=\s*-\d+|Zip64 is not supported|exceeds Number\.MAX_SAFE_INTEGER|ERR_UNSUPPORTED_UINT64|ERR_UNSUPPORTED_FORMAT|ERR_UNSUPPORTED_COMPRESSION|compression method not supported|deflate64|32-bit.*offset/i.test(
     rawMessage,
   );
 }
 
-export function formatOriginalErrorDetail(err: unknown): string {
+export function isZipTruncatedError(rawMessage: string): boolean {
+  return /end of central directory|end of zip64 central directory|central directory header not found|local file header not found|entry data out of bounds|unexpected end of file|can't find end of central|eocdr/i.test(
+    rawMessage,
+  );
+}
+
+export function isZipSignatureOrCorruptionError(rawMessage: string): boolean {
+  return /end of central directory|end of zip64|central directory|local file header|out of bounds|bad crc|invalid crc32|crc|invalid zip|not a zip|bad zip|file format is not recognized|corrupted zip|corrupt|invalid signature|signature|invalid compressed data|compressed data|unexpected end of file|split zip file|encrypted central directory|file contains encrypted entry|can't find end of central/i.test(
+    rawMessage,
+  );
+}
+
+function formatArchiveContextSummary(ctx?: RuntimeArchiveContext): string {
+  if (!ctx) return '';
+  const parts: string[] = [];
+  if (typeof ctx.fileSizeBytes === 'number' && ctx.fileSizeBytes > 0) {
+    parts.push(`檔案大小：${formatBytes(ctx.fileSizeBytes)} (${ctx.fileSizeBytes.toLocaleString()} bytes)`);
+  }
+  if (typeof ctx.isZip64 === 'boolean') {
+    parts.push(`ZIP64 狀態：${ctx.isZip64 ? '已啟用／超過 2GB' : '標準 32-bit ZIP'}`);
+  } else if (typeof ctx.fileSizeBytes === 'number' && ctx.fileSizeBytes >= 0x80000000) {
+    parts.push('ZIP64 狀態：檔案超過 2GB（需 ZIP64 64-bit 偏移量）');
+  }
+  if (ctx.engine) {
+    parts.push(`讀取引擎：${ctx.engine}`);
+  }
+  return parts.join('｜');
+}
+
+export function formatOriginalErrorDetail(err: unknown, context?: RuntimeArchiveContext): string {
   const errName = extractErrorName(err) || 'Error';
   const rawMessage = extractErrorMessage(err) || 'Unknown error';
-  const base = `${errName}: ${rawMessage}`;
+  const lines = [`${errName}: ${rawMessage}`];
+  const mergedCtx: RuntimeArchiveContext | undefined =
+    err && typeof err === 'object' && 'archiveContext' in err && (err as ZipStageError).archiveContext
+      ? { ...(err as ZipStageError).archiveContext, ...context }
+      : context;
+  const ctxSummary = formatArchiveContextSummary(mergedCtx);
+  if (ctxSummary) {
+    lines.push(ctxSummary);
+  }
   if (err && typeof err === 'object' && 'attempts' in err && Array.isArray((err as ZipStageError).attempts)) {
     const attempts = (err as ZipStageError).attempts;
     if (attempts.length > 0) {
-      return `${base}\n嘗試途徑：${attempts.join(' → ')}`;
+      lines.push(`嘗試途徑：${attempts.join(' → ')}`);
     }
   }
-  return base;
+  return lines.join('\n');
 }
 
 /**
  * Classifies runtime exceptions into structured, actionable diagnostics in Traditional Chinese.
- * Strictly prioritizes FILE_PERMISSION_LOST over CORRUPT_ZIP so Android content:// permission
- * revocation errors are never misreported as damaged archives.
+ * Strictly prioritizes FILE_PERMISSION_LOST over ZIP64_UNSUPPORTED / CORRUPT_ZIP so Android
+ * content:// permission revocation errors are never misreported as damaged archives.
  */
 export function classifyRuntimeError(
   err: unknown,
   targetName: string,
   stage: RuntimeErrorStage,
+  context?: RuntimeArchiveContext,
 ): TileDiagnosticIssue {
   const effectiveStage = err instanceof ZipStageError ? err.stage : stage;
+  const mergedCtx: RuntimeArchiveContext | undefined =
+    err instanceof ZipStageError && err.archiveContext
+      ? { ...err.archiveContext, ...context }
+      : context;
   const rawMessage = extractErrorMessage(err);
   const errName = extractErrorName(err);
-  const detail = formatOriginalErrorDetail(err);
+  const detail = formatOriginalErrorDetail(err, mergedCtx);
+  const sizeNote =
+    mergedCtx?.fileSizeBytes && mergedCtx.fileSizeBytes > 0
+      ? `（檔案大小：${formatBytes(mergedCtx.fileSizeBytes)}，ZIP64：${
+          mergedCtx.isZip64 || mergedCtx.fileSizeBytes >= 0x80000000 ? '是' : '標準／未知'
+        }）`
+      : '';
 
   // 1. File permission / Android content:// access revocation MUST be checked FIRST
   if (isFilePermissionError(err)) {
@@ -301,14 +365,28 @@ export function classifyRuntimeError(
       tileName: targetName,
       title: 'Android 檔案存取權限已失效',
       reason:
-        'Android 檔案／資料夾存取權限已失效，請喺檔案選擇器切換至本機 Download 資料夾重新授權或揀選 .zip／資料夾（避免由『最近』或搜尋結果揀檔）',
+        `Android 檔案／資料夾存取權限已失效，請喺檔案選擇器切換至本機 Download 資料夾重新授權或揀選 .zip／資料夾（避免由『最近』或搜尋結果揀檔）${sizeNote}`,
       suggestion:
         '請按下方「重新授權此資料夾／檔案」，喺選擇器左側選單揀選本機儲存空間嘅「Download」／「下載」資料夾重新開啟，避免由「最近」、搜尋結果或雲端捷徑揀選。',
       detail,
     });
   }
 
-  // 2. Out of memory / allocation failure
+  // 2. ZIP64 / legacy 32-bit offset overflow / unsupported compression method
+  if (isZip64OrOffsetLimitError(rawMessage)) {
+    return createDiagnosticIssue({
+      severity: 'error',
+      code: 'ZIP64_UNSUPPORTED',
+      tileName: targetName,
+      title: 'ZIP64／大型壓縮檔格式限制',
+      reason: `偵測到大型 ZIP64 偏移量或非標準壓縮格式異常${sizeNote}（例如舊版 32-bit 引擎偏移量溢位 asked index 為負數，或壓縮檔採用不支援嘅演算法）。`,
+      suggestion:
+        '系統已預設採用支援 ZIP64 與 BigInt 64-bit 偏移量嘅 @zip.js/zip.js 串流引擎；如壓縮檔使用了 Deflate64／LZMA 或自訂加密，請改用標準 Deflate / Store ZIP64 重新壓縮後再試。',
+      detail,
+    });
+  }
+
+  // 3. Out of memory / allocation failure
   if (
     errName === 'RangeError' ||
     /out of memory|array buffer allocation|allocation failed|memory limit|cannot allocate/i.test(
@@ -320,14 +398,14 @@ export function classifyRuntimeError(
       code: 'OUT_OF_MEMORY',
       tileName: targetName,
       title: '記憶體不足（無法完成解壓或渲染）',
-      reason: `處理「${targetName}」時瀏覽器記憶體耗盡，無法繼續分配緩衝區。`,
+      reason: `處理「${targetName}」時瀏覽器記憶體耗盡，無法繼續分配緩衝區${sizeNote}。`,
       suggestion:
         '請切換至「Power Save (Anti-Crash)」模式、按「Keep Current」釋放其他分頁、卸載未查看的 Tile，或改用電腦瀏覽器開啟。',
       detail,
     });
   }
 
-  // 3. WebGL context lost
+  // 4. WebGL context lost
   if (effectiveStage === 'webgl' || /context lost|webgl/i.test(rawMessage)) {
     return createDiagnosticIssue({
       severity: 'error',
@@ -341,55 +419,58 @@ export function classifyRuntimeError(
     });
   }
 
-  // 4. Empty archive (no .obj)
+  // 5. Empty archive (no .obj)
   if (/no \.obj file/i.test(rawMessage)) {
     return createDiagnosticIssue({
       severity: 'error',
       code: 'EMPTY_ARCHIVE',
       tileName: targetName,
       title: '找不到有效的 .obj 模型檔',
-      reason: `「${targetName}」不含任何有效嘅 .obj 格式 3D 模型檔案。`,
+      reason: `「${targetName}」不含任何有效嘅 .obj 格式 3D 模型檔案${sizeNote}。`,
       suggestion:
         '請確認從 CSDI 門戶下載的是「OBJ」格式壓縮檔或已解壓的資料夾（非 GeoJSON、SHP、3D Tiles 或 FBX），且並非只有快取／垃圾檔。',
       detail,
     });
   }
 
-  // 5. Local file read failure (NOT a JSZip extraction/corruption error)
+  // 6. Local file read failure (NOT a ZIP extraction/corruption error)
   if (effectiveStage === 'file-read') {
     return createDiagnosticIssue({
       severity: 'error',
       code: 'FILE_READ_ERROR',
       tileName: targetName,
       title: '無法讀取本機檔案／資料夾（非壓縮檔損毀）',
-      reason: `瀏覽器未能讀取「${targetName}」嘅位元組內容（已先後嘗試分塊／arrayBuffer 與 FileReader）。`,
+      reason: `瀏覽器未能讀取「${targetName}」嘅位元組內容${sizeNote}（已先後嘗試串流／分塊及 FileReader）。`,
       suggestion:
         '請確認檔案或資料夾仍存在於本機「Download」資料夾且未有被其他 App 鎖定或同步中，再按「重新授權此資料夾／檔案」重試。',
       detail,
     });
   }
 
-  // 6. Corrupt or unsupported ZIP archive — ONLY in JSZip unzip stage with ZIP structural errors
+  // 7. Truncated tail vs CRC/signature corruption — ONLY in unzip stage
   if (effectiveStage === 'unzip' && isZipSignatureOrCorruptionError(rawMessage)) {
+    const truncated = isZipTruncatedError(rawMessage);
     return createDiagnosticIssue({
       severity: 'error',
       code: 'CORRUPT_ZIP',
       tileName: targetName,
-      title: 'ZIP 壓縮檔損毀或格式無效',
-      reason: `進入 JSZip 解壓階段後發生中央目錄／CRC／簽名錯誤，「${targetName}」可能下載中斷、已損毀或並非標準 .zip 格式。`,
+      title: truncated ? 'ZIP 檔尾截斷或中央目錄遺失' : 'ZIP 壓縮檔損毀或格式無效',
+      reason: truncated
+        ? `讀取 ZIP 中央目錄／檔尾（EOCDR / ZIP64 Locator）失敗${sizeNote}，「${targetName}」極可能下載未完成或檔尾被截斷。`
+        : `進入 ZIP 解壓階段後發生 CRC／資料塊／簽名校驗錯誤${sizeNote}，「${targetName}」可能損毀或並非標準 .zip 格式。`,
       suggestion:
-        '請從 CSDI 門戶重新下載該 .zip 檔，確認檔案大小正常後再試；如檔案經過其他工具重新壓縮，請確保使用標準 Deflate .zip 格式。',
+        '請核對下載後嘅檔案大小是否與 CSDI 來源一致；如檔案大小偏細或下載曾中斷，請重新下載完整 .zip 後再試。',
       detail,
     });
   }
 
-  // 7. Generic single-tile / parsing error
+  // 8. Generic single-tile / parsing error
   return createDiagnosticIssue({
     severity: 'error',
     code: 'TILE_LOAD_ERROR',
     tileName: targetName,
     title: 'Tile 解析或載入失敗',
-    reason: `載入「${targetName}」的幾何資料或材質時發生異常。`,
+    reason: `載入「${targetName}」的幾何資料或材質時發生異常${sizeNote}。`,
     suggestion:
       '請展開該 Tile 檢查是否缺少 .mtl 或貼圖；可嘗試重新載入該 Tile，或略過此 Tile 繼續瀏覽其他區域。',
     detail,

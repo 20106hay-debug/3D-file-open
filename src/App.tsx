@@ -69,6 +69,7 @@ import {
   PwaInstallButton,
 } from './components/PwaControls';
 import {
+  ZIP64_BOUNDARY_BYTES,
   ZipConcurrencyQueue,
   applyAxisOrientationAndCenter,
   disposeLoadedTile,
@@ -171,6 +172,8 @@ interface MapTab {
   fileName: string | null;
   sourceKind?: 'zip' | 'folder' | 'url';
   sourceMeta: PersistedSourceMeta | null;
+  archiveBytes?: number;
+  isZip64?: boolean;
   status: TabStatus;
   progress: number;
   step: string;
@@ -209,6 +212,8 @@ function createEmptyTab(seq: number): MapTab {
     title: `Tile ${seq}`,
     fileName: null,
     sourceMeta: null,
+    archiveBytes: 0,
+    isZip64: false,
     status: 'empty',
     progress: 0,
     step: '',
@@ -264,12 +269,15 @@ function hydrateTabFromPersisted(pt: PersistedTabState): MapTab {
     restoredStatuses[b.id] = b.wasLoaded ? 'loaded' : 'unloaded';
   }
 
+  const restoredBytes = pt.sourceMeta?.sizeBytes ?? 0;
   return {
     id: pt.id,
     title: pt.title,
     fileName: pt.fileName,
     sourceKind: pt.sourceKind,
     sourceMeta: pt.sourceMeta,
+    archiveBytes: restoredBytes,
+    isZip64: pt.sourceKind !== 'folder' && restoredBytes >= ZIP64_BOUNDARY_BYTES,
     status: restoredStatus,
     progress: pt.progress,
     step: pt.step,
@@ -712,6 +720,8 @@ export default function App() {
       updateTab(tabId, {
         ...(titleOverride ? { title: titleOverride } : {}),
         ...(fileNameOverride ? { fileName: fileNameOverride } : {}),
+        archiveBytes: bundle.archiveBytes,
+        isZip64: bundle.isZip64,
         status: 'ready',
         progress: 100,
         step: 'Ready',
@@ -774,14 +784,17 @@ export default function App() {
       const isQueued = queueRef.current.getPendingCount() > 0;
       const sourceMeta = buildSourceMetaFromFile(file);
 
+      const isLargeZip64 = file.size >= ZIP64_BOUNDARY_BYTES;
       updateTab(tabId, {
         title: displayName,
         fileName: file.name,
         sourceKind: 'zip',
         sourceMeta,
+        archiveBytes: file.size,
+        isZip64: isLargeZip64,
         status: isQueued ? 'queued' : 'loading',
         progress: 2,
-        step: isQueued ? 'Queued behind active extraction...' : 'Starting extraction...',
+        step: isQueued ? 'Queued behind active extraction...' : `Scanning Central Directory (${formatBytes(file.size)}${isLargeZip64 ? ' · ZIP64' : ''})...`,
         errorMessage: null,
         fatalIssue: null,
       });
@@ -827,7 +840,11 @@ export default function App() {
         });
       } catch (err) {
         if ((err as Error)?.name === 'AbortError') return;
-        const classified = classifyRuntimeError(err, file.name, 'file-read');
+        const classified = classifyRuntimeError(err, file.name, 'file-read', {
+          fileSizeBytes: file.size,
+          isZip64: file.size >= ZIP64_BOUNDARY_BYTES,
+          engine: 'zip.js',
+        });
         setTabs((prev) =>
           prev.map((t) =>
             t.id === tabId
@@ -1239,7 +1256,11 @@ export default function App() {
         });
       } catch (err) {
         const classified = {
-          ...classifyRuntimeError(err, tile.objName, 'tile-load'),
+          ...classifyRuntimeError(err, tile.objName, 'tile-load', {
+            fileSizeBytes: bundle.archiveBytes,
+            isZip64: bundle.isZip64,
+            engine: bundle.zipEngine,
+          }),
           tileId: tile.id,
         };
         bundle.failedTileIds.add(tile.id);
@@ -1292,7 +1313,11 @@ export default function App() {
         );
       } catch (err) {
         const classified = {
-          ...classifyRuntimeError(err, tile.objName, 'tile-load'),
+          ...classifyRuntimeError(err, tile.objName, 'tile-load', {
+            fileSizeBytes: bundle.archiveBytes,
+            isZip64: bundle.isZip64,
+            engine: bundle.zipEngine,
+          }),
           tileId: tile.id,
         };
         bundle.issues.push(classified);
@@ -1762,6 +1787,15 @@ export default function App() {
           <div className="flex items-center gap-2 whitespace-nowrap" data-testid="model-stats">
             {activeTab?.status === 'ready' ? (
               <>
+                {(activeTab.archiveBytes ?? 0) > 0 && (
+                  <>
+                    <span className="text-sky-300">
+                      {formatBytes(activeTab.archiveBytes ?? 0)}
+                      {activeTab.isZip64 ? ' · ZIP64' : ''}
+                    </span>
+                    <span aria-hidden="true" className="text-slate-600">·</span>
+                  </>
+                )}
                 <span>Verts: {activeTab.vertexCount.toLocaleString()}</span>
                 <span aria-hidden="true" className="text-slate-600">·</span>
                 <span>Mem: {formatBytes(activeTab.estimatedMemoryBytes)}</span>
@@ -2072,6 +2106,10 @@ export default function App() {
                   </h2>
                   <p className="mt-0.5 text-xs font-mono-tabular text-sky-300 break-all">
                     對象：{activeTab.fatalIssue?.tileName || activeTab.fileName || activeTab.title}
+                    {(activeTab.archiveBytes ?? activeTab.sourceMeta?.sizeBytes ?? 0) > 0
+                      ? ` · ${formatBytes(activeTab.archiveBytes ?? activeTab.sourceMeta?.sizeBytes ?? 0)}`
+                      : ''}
+                    {activeTab.isZip64 ? ' · ZIP64' : ''}
                   </p>
                 </div>
               </div>
@@ -2271,6 +2309,8 @@ export default function App() {
             onClose={() => updateTab(activeTab.id, { drawerOpen: false })}
             archiveFileName={activeTab.fileName}
             archiveId={activeTab.archiveId}
+            archiveBytes={activeTab.archiveBytes ?? activeTab.sourceMeta?.sizeBytes}
+            isZip64={activeTab.isZip64}
             tiles={sortedActiveTiles}
             sortMode={activeTab.sortMode}
             onSortModeChange={handleSortModeChange}
