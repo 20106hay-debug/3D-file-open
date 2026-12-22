@@ -589,7 +589,8 @@ export function buildStandaloneSingleFileHtml(): string {
   updateOnlineBadge();
 
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.protocol === 'http:')) {
-    navigator.serviceWorker.register('./sw.js', { scope: './' }).then(function (reg) {
+    navigator.serviceWorker.register('./sw.js', { scope: './', updateViaCache: 'none' }).then(function (reg) {
+      if (typeof reg.update === 'function') reg.update().catch(function () {});
       var watch = function (w) {
         if (!w) return;
         w.addEventListener('statechange', function () {

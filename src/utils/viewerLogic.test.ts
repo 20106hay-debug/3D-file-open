@@ -781,12 +781,17 @@ test('sessionPersistence persists lightweight metadata only, enforces caps, hand
   assert.ok(pwaHook.includes("updateViaCache: 'none'"));
 
   const workflow = fs.readFileSync('.github/workflows/deploy-pages.yml', 'utf8');
-  assert.ok(workflow.includes('/3D-file-open/'));
-  assert.ok(workflow.includes('/src/main'));
-  assert.ok(workflow.includes('public/index.html'));
-  assert.ok(workflow.includes('dist/src/main.tsx'));
+  assert.ok(workflow.includes('npm install --legacy-peer-deps'));
+  assert.ok(workflow.includes('npm run verify:dist'));
   assert.ok(workflow.includes('upload-pages-artifact'));
+  assert.ok(workflow.includes('path: dist'));
   assert.ok(workflow.includes('deploy-pages'));
+
+  const verifyGate = fs.readFileSync('scripts/verify-dist.mjs', 'utf8');
+  assert.ok(verifyGate.includes('/3D-file-open/assets/'));
+  assert.ok(verifyGate.includes('src/main.tsx'));
+  assert.ok(verifyGate.includes('public'));
+  assert.ok(verifyGate.includes('dist/src/main.tsx') || verifyGate.includes("'src', 'main.tsx'"));
 
   const appTsx = fs.readFileSync('src/App.tsx', 'utf8');
   assert.ok(appTsx.includes('FILE_PICKER_UNAVAILABLE'));
@@ -801,8 +806,11 @@ test('sessionPersistence persists lightweight metadata only, enforces caps, hand
   assert.ok(indexHtml.includes("searchParams.set('_r'"));
 
   const html = buildStandaloneSingleFileHtml();
+  const diskStandaloneHtml = fs.readFileSync('public/csdi-3d-viewer.html', 'utf8');
+  assert.equal(html, diskStandaloneHtml);
   assert.ok(html.includes('csdi_3d_viewer_session_v1'));
   assert.ok(html.includes('./sw.js'));
+  assert.ok(html.includes("updateViaCache: 'none'"));
   assert.ok(html.includes('離線模式（已快取）'));
   assert.ok(html.includes('快取狀態'));
   assert.ok(html.includes('清除已存狀態'));

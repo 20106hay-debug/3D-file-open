@@ -27,30 +27,16 @@ jobs:
           node-version: 22
 
       - name: Install dependencies
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci --legacy-peer-deps --no-audit --no-fund
-          else
-            npm install --legacy-peer-deps --no-audit --no-fund
-          fi
+        run: npm install --legacy-peer-deps --no-audit --no-fund
 
       - name: Clean & Build Vite production bundle
         run: |
           rm -rf dist
           npm run build
 
-      - name: Verify compiled dist/ output (strict dist-only & no uncompiled /src/main.tsx)
+      - name: Verify compiled dist/ output (strict dist-only & no uncompiled src/main.tsx)
         run: |
-          test -f dist/index.html
-          test -f dist/manifest.webmanifest
-          test -f dist/sw.js
-          test ! -e public/index.html
-          test ! -e dist/src/main.tsx
-          if grep -qE '/src/main\.tsx|src="/src/|@vite/client' dist/index.html; then
-            echo "ERROR: dist/index.html still references uncompiled /src/main.tsx!"
-            exit 1
-          fi
-          grep -q '/3D-file-open/assets/' dist/index.html
+          npm run verify:dist
           touch dist/.nojekyll
 
       - name: Configure GitHub Pages
