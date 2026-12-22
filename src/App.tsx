@@ -4,8 +4,10 @@ import {
   AlertTriangle,
   Box,
   Check,
+  ChevronDown,
   Copy,
   Download,
+  EyeOff,
   FileArchive,
   FolderOpen,
   Layers,
@@ -345,6 +347,7 @@ export default function App() {
   const [dockCollapsed, setDockCollapsed] = useState<boolean>(
     () => typeof window !== 'undefined' && window.innerWidth < 640,
   );
+  const [emptyGuideCollapsed, setEmptyGuideCollapsed] = useState<boolean>(false);
   const [isDraggingOver, setIsDraggingOver] = useState<boolean>(false);
   const [isExtractingAny, setIsExtractingAny] = useState<boolean>(false);
   const [queuePending, setQueuePending] = useState<number>(0);
@@ -1548,13 +1551,15 @@ export default function App() {
           return input;
         }
       }
-      setPickerFeedback({
-        severity: 'info',
-        message:
-          kind === 'folder'
-            ? '已觸發資料夾選擇器，請於系統視窗揀選 CSDI 資料夾…'
-            : '已觸發 .zip 檔案選擇器，請於系統視窗揀選壓縮檔…',
-      });
+      setTimeout(() => {
+        setPickerFeedback({
+          severity: 'info',
+          message:
+            kind === 'folder'
+              ? '已觸發資料夾選擇器，請於系統視窗揀選 CSDI 資料夾…'
+              : '已觸發 .zip 檔案選擇器，請於系統視窗揀選壓縮檔…',
+        });
+      }, 0);
       return input;
     },
     [appendPickerIssue],
@@ -1893,12 +1898,11 @@ export default function App() {
           className="sr-only"
           style={{
             position: 'fixed',
-            top: 0,
-            left: 0,
+            top: '-10000px',
+            left: '-10000px',
             width: '1px',
             height: '1px',
-            opacity: 0.001,
-            pointerEvents: 'none',
+            opacity: 0,
             overflow: 'hidden',
           }}
           onChange={(e) => {
@@ -1928,12 +1932,11 @@ export default function App() {
           className="sr-only"
           style={{
             position: 'fixed',
-            top: 0,
-            left: 0,
+            top: '-10000px',
+            left: '-10000px',
             width: '1px',
             height: '1px',
-            opacity: 0.001,
-            pointerEvents: 'none',
+            opacity: 0,
             overflow: 'hidden',
           }}
           onChange={(e) => {
@@ -1951,16 +1954,82 @@ export default function App() {
           }}
         />
 
-        {/* Empty Tab Dropzone */}
-        {activeTab?.status === 'empty' && (
-          <div className="absolute inset-0 z-20 flex items-center justify-center p-4 bg-slate-950/80 overflow-y-auto">
+        {/* Collapsed Guide Floating Bar (Allows full 3D viewport inspection and quick action) */}
+        {activeTab?.status === 'empty' && emptyGuideCollapsed && !isDraggingOver && (
+          <div
+            data-testid="collapsed-guide-bar"
+            className="absolute top-4 left-1/2 -translate-x-1/2 z-25 pointer-events-auto flex items-center gap-2 px-3.5 py-1.5 rounded-full border border-sky-500/40 bg-slate-900/95 shadow-2xl text-xs font-medium text-slate-200"
+          >
+            <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" aria-hidden="true" />
+            <span className="text-slate-300">尚未載入圖塊</span>
+            <span className="text-slate-600">|</span>
+            <button
+              type="button"
+              onClick={() => setEmptyGuideCollapsed(false)}
+              className="text-sky-400 hover:text-sky-300 flex items-center gap-1 cursor-pointer font-semibold transition-colors"
+              title="展開引導卡以檢視詳細指引與範例"
+              aria-label="展開引導卡"
+              data-testid="expand-guide-btn"
+            >
+              <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>展開引導卡</span>
+            </button>
+            <span className="text-slate-600">|</span>
+            <label
+              htmlFor={ZIP_INPUT_ID}
+              role="button"
+              tabIndex={0}
+              onClick={(e) => handlePickerLabelClick('zip', e)}
+              onKeyDown={(e) => handlePickerKeyDown('zip', e)}
+              className="text-sky-300 hover:text-sky-100 flex items-center gap-1 cursor-pointer transition-colors"
+              title="選擇 .zip"
+            >
+              <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>.zip</span>
+            </label>
+            <label
+              htmlFor={FOLDER_INPUT_ID}
+              role="button"
+              tabIndex={0}
+              onClick={(e) => handlePickerLabelClick('folder', e)}
+              onKeyDown={(e) => handlePickerKeyDown('folder', e)}
+              className="text-sky-300 hover:text-sky-100 flex items-center gap-1 cursor-pointer transition-colors"
+              title="選擇資料夾"
+            >
+              <FolderOpen className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
+              <span>資料夾</span>
+            </label>
+          </div>
+        )}
+
+        {/* Empty Tab Dropzone Card */}
+        {activeTab?.status === 'empty' && (!emptyGuideCollapsed || isDraggingOver) && (
+          <div className="absolute inset-0 z-20 pointer-events-none flex flex-col items-center justify-center p-4 pb-28 sm:pb-24 overflow-y-auto">
+            {/* Non-blocking background tint */}
+            <div className="absolute inset-0 bg-slate-950/70 pointer-events-none" />
+
             <div
-              className={`w-full max-w-lg rounded-2xl border border-dashed p-6 sm:p-8 text-center transition-colors ${
+              className={`relative z-10 pointer-events-auto w-full max-w-lg rounded-2xl border border-dashed p-6 sm:p-8 text-center transition-colors shadow-2xl ${
                 isDraggingOver
-                  ? 'border-sky-400 bg-sky-950/30'
+                  ? 'border-sky-400 bg-sky-950/40'
                   : 'border-slate-700 bg-slate-900/95'
               }`}
             >
+              {/* Collapse button on top-right */}
+              <div className="absolute top-3.5 right-3.5 flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setEmptyGuideCollapsed(true)}
+                  className="px-2.5 py-1 rounded-lg border border-white/10 bg-slate-800/80 hover:bg-slate-700 text-xs font-medium text-slate-300 hover:text-slate-100 flex items-center gap-1 cursor-pointer transition-colors"
+                  title="收合引導卡以檢視 3D 視埠與網格"
+                  aria-label="收合引導卡"
+                  data-testid="collapse-guide-btn"
+                >
+                  <EyeOff className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                  <span>收合引導卡</span>
+                </button>
+              </div>
+
               <div className="mx-auto mb-4 w-12 h-12 rounded-xl bg-slate-800 border border-white/10 flex items-center justify-center">
                 <FileArchive className="w-6 h-6 text-sky-400" aria-hidden="true" />
               </div>
@@ -2329,7 +2398,7 @@ export default function App() {
         )}
 
         {/* Collapsible Bottom Control Dock (Zero Backdrop-Blur Over WebGL) */}
-        <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-15 w-[min(860px,95vw)] flex flex-col items-center pointer-events-none">
+        <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-35 w-[min(860px,95vw)] flex flex-col items-center pointer-events-none">
           <button
             type="button"
             onClick={() => setDockCollapsed((v) => !v)}

@@ -91,16 +91,17 @@
       border: 1px solid var(--border); border-radius: 6px;
       padding: 4px 8px; font-size: 12px; min-height: 30px;
     }
-    .stage { position: relative; flex: 1; overflow: hidden; background: #090d16; }
-    #canvas-host { position: absolute; inset: 0; width: 100%; height: 100%; }
     .overlay-center {
-      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-      padding: 16px; z-index: 20; pointer-events: auto; overflow-y: auto;
-      background: rgba(9, 13, 22, 0.88);
+      position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      padding: 16px 16px 88px 16px; z-index: 20; pointer-events: none; overflow-y: auto;
+      background: rgba(9, 13, 22, 0.75);
+    }
+    .overlay-center > * {
+      pointer-events: auto;
     }
     .sr-only-input {
-      position: fixed; top: 0; left: 0; width: 1px; height: 1px;
-      opacity: 0.001; pointer-events: none; overflow: hidden;
+      position: fixed; top: -10000px; left: -10000px; width: 1px; height: 1px;
+      opacity: 0; overflow: hidden; clip: rect(0, 0, 0, 0);
     }
     .drop-card {
       width: 100%; max-width: 480px;
@@ -203,7 +204,7 @@
     }
     .bottom-dock {
       position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%);
-      width: min(780px, 94vw); z-index: 15;
+      width: min(780px, 94vw); z-index: 35;
       display: flex; flex-direction: column; align-items: center;
       pointer-events: none;
     }
@@ -338,11 +339,24 @@
     </div>
   </header>
 
-  <main class="stage">
+  <main class="stage" id="main-stage">
     <div id="canvas-host"></div>
 
+    <div id="collapsed-guide-bar" class="hidden" style="position:absolute;top:14px;left:50%;transform:translateX(-50%);z-index:25;display:flex;align-items:center;gap:8px;padding:6px 14px;border-radius:9999px;border:1px solid rgba(56,189,248,0.4);background:rgba(15,23,42,0.95);color:#e2e8f0;font-size:12px;font-weight:600;box-shadow:0 10px 25px rgba(0,0,0,0.4);pointer-events:auto;">
+      <span style="display:inline-block;width:8px;height:8px;border-radius:9999px;background:#f59e0b;"></span>
+      <span style="color:#94a3b8;">尚未載入圖塊</span>
+      <span style="color:#475569;">|</span>
+      <button type="button" id="expand-guide-btn" style="background:none;border:none;color:#38bdf8;cursor:pointer;font-weight:600;padding:2px 4px;font-size:12px;">展開引導卡</button>
+      <span style="color:#475569;">|</span>
+      <label for="zip-file-input" style="color:#7dd3fc;cursor:pointer;padding:2px 4px;font-size:12px;">.zip</label>
+      <label for="folder-file-input" style="color:#7dd3fc;cursor:pointer;padding:2px 4px;font-size:12px;">資料夾</label>
+    </div>
+
     <div class="overlay-center" id="empty-overlay">
-      <div class="drop-card" id="drop-zone">
+      <div class="drop-card" id="drop-zone" style="position:relative;">
+        <div style="display:flex;justify-content:flex-end;margin-bottom:8px;">
+          <button type="button" id="collapse-guide-btn" class="action-btn" style="min-height:30px;padding:0 10px;font-size:12px;">收合引導卡</button>
+        </div>
         <h2>HK CSDI 3D Map (.zip / 資料夾)</h2>
         <p>直接開啟 CSDI .zip 壓縮檔或已解壓多層資料夾（如 11-SE-20A/11-SE-20A-1/...）。自動略過 .trashed-*、__MACOSX、._*、.DS_Store 同縮圖快取，並按編號自然排序。</p>
         <input type="file" id="zip-file-input" accept=".zip,application/zip,application/x-zip-compressed" class="sr-only-input" />
@@ -942,6 +956,7 @@ let nextTabSeq = 1;
 const tabs = [];
 let activeTabId = null;
 let saveTimer = null;
+let emptyGuideCollapsed = false;
 
 function createTab() {
   const id = 'tab-' + (nextTabSeq++);
@@ -2575,7 +2590,11 @@ function renderUI() {
   }
 
   const t = getActiveTab();
-  document.getElementById('empty-overlay').classList.toggle('hidden', !t || t.status !== 'empty');
+  const showEmpty = Boolean(t && t.status === 'empty');
+  const emptyOverlay = document.getElementById('empty-overlay');
+  const collapsedGuideBar = document.getElementById('collapsed-guide-bar');
+  if (emptyOverlay) emptyOverlay.classList.toggle('hidden', !showEmpty || emptyGuideCollapsed);
+  if (collapsedGuideBar) collapsedGuideBar.classList.toggle('hidden', !showEmpty || !emptyGuideCollapsed);
   document.getElementById('restored-overlay').classList.toggle('hidden', !t || t.status !== 'restored');
   document.getElementById('progress-overlay').classList.toggle('hidden', !t || t.status !== 'loading');
   document.getElementById('error-overlay').classList.toggle('hidden', !t || t.status !== 'error');
@@ -2737,7 +2756,9 @@ function validatePickerEl(kind) {
     logPickerIssue('warning', 'FOLDER_PICKER_UNSUPPORTED', kind, '此瀏覽器未完整支援資料夾選擇', '缺乏 webkitdirectory 支援，若無反應請改用「選擇 .zip」。', '建議於手機改選 .zip 壓縮檔。');
     return el;
   }
-  showPickerFeedback('info', kind === 'folder' ? '已觸發資料夾選擇器，請於系統視窗揀選資料夾…' : '已觸發 .zip 檔案選擇器，請於系統視窗揀選壓縮檔…');
+  setTimeout(() => {
+    showPickerFeedback('info', kind === 'folder' ? '已觸發資料夾選擇器，請於系統視窗揀選資料夾…' : '已觸發 .zip 檔案選擇器，請於系統視窗揀選壓縮檔…');
+  }, 0);
   return el;
 }
 function triggerPickerSafe(kind) {
@@ -2747,6 +2768,11 @@ function triggerPickerSafe(kind) {
     logPickerIssue('error', 'FILE_PICKER_TRIGGER_FAILED', kind, '無法彈出檔案選擇器', '瀏覽器阻止了程式觸發檔案選擇器。', '請改用直接點按標籤按鈕或拖放匯入。', err instanceof Error ? err.name + ': ' + err.message : String(err));
   }
 }
+const collapseBtn = document.getElementById('collapse-guide-btn');
+if (collapseBtn) collapseBtn.onclick = () => { emptyGuideCollapsed = true; renderUI(); };
+const expandBtn = document.getElementById('expand-guide-btn');
+if (expandBtn) expandBtn.onclick = () => { emptyGuideCollapsed = false; renderUI(); };
+
 document.getElementById('pick-file-btn').onclick = (e) => {
   if (!validatePickerEl('zip')) e.preventDefault();
 };

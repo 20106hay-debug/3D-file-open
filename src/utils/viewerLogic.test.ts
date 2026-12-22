@@ -917,4 +917,32 @@ test('ZIP64 streaming loader reads Central Directory via slice() without whole-f
   }
 });
 
+test('16. Empty guide card collapse/expand, bottom dock z-35, and picker responsiveness', async () => {
+  const fs = await import('fs');
+  const appTsx = fs.readFileSync('src/App.tsx', 'utf-8');
+  const standaloneHtml = fs.readFileSync('public/csdi-3d-viewer.html', 'utf-8');
+
+  // Verify App.tsx has collapse/expand guide card controls
+  assert.ok(appTsx.includes('data-testid="collapse-guide-btn"'), 'App.tsx must have collapse-guide-btn');
+  assert.ok(appTsx.includes('data-testid="expand-guide-btn"'), 'App.tsx must have expand-guide-btn');
+  assert.ok(appTsx.includes('data-testid="collapsed-guide-bar"'), 'App.tsx must have collapsed-guide-bar');
+
+  // Verify bottom dock is elevated to z-35 above overlays
+  assert.ok(appTsx.includes('z-35 w-[min(860px,95vw)]'), 'App.tsx bottom dock must have z-35');
+
+  // Verify file inputs do NOT have pointerEvents: 'none'
+  assert.ok(!appTsx.includes("pointerEvents: 'none'"), 'App.tsx must not disable pointerEvents on file inputs');
+
+  // Verify overlay container has pointer-events-none and card has pointer-events-auto
+  assert.ok(appTsx.includes('pointer-events-none flex flex-col items-center justify-center p-4 pb-28 sm:pb-24'), 'App.tsx overlay container must be non-blocking');
+  assert.ok(appTsx.includes('relative z-10 pointer-events-auto'), 'App.tsx guide card must have pointer-events-auto');
+
+  // Verify standalone HTML parity
+  assert.ok(standaloneHtml.includes('id="collapse-guide-btn"'), 'Standalone HTML must have collapse-guide-btn');
+  assert.ok(standaloneHtml.includes('id="expand-guide-btn"'), 'Standalone HTML must have expand-guide-btn');
+  assert.ok(standaloneHtml.includes('id="collapsed-guide-bar"'), 'Standalone HTML must have collapsed-guide-bar');
+  assert.ok(standaloneHtml.includes('z-index: 35;'), 'Standalone HTML bottom dock must have z-index: 35');
+  assert.ok(!standaloneHtml.includes('.sr-only-input {\n      position: fixed; top: 0; left: 0; width: 1px; height: 1px;\n      opacity: 0.001; pointer-events: none;'), 'Standalone HTML must not have pointer-events: none on sr-only-input');
+});
+
 
