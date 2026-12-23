@@ -1798,18 +1798,193 @@ function applyWireframe(root, enabled) {
   });
 }
 
+const MTL_TEXTURE_TIMEOUT_MS = 8000;
+const SAFE_MAX_TEXTURE_PX = 2048;
+const MTL_MAP_PROPS = new Set(['map_ka', 'map_kd', 'map_ks', 'map_ke', 'map_ns', 'map_d', 'map_bump', 'bump', 'disp', 'decal', 'refl', 'norm']);
+
+function resolveSafeMaxTex(maxTex) {
+  if (!Number.isFinite(maxTex) || maxTex <= 0) return SAFE_MAX_TEXTURE_PX;
+  return Math.max(64, Math.min(SAFE_MAX_TEXTURE_PX, Math.round(maxTex)));
+}
+
+function resolveMtlConcurrency(cfg) {
+  if (!cfg || cfg.mode === 'power-save') return 1;
+  return Math.max(1, Math.min(2, Math.floor(cfg.texBatch || 1)));
+}
+
 async function downscaleIfNeeded(blob, maxTex, mime) {
+  const safeMax = resolveSafeMaxTex(maxTex);
   if (typeof createImageBitmap !== 'function') return { blob, w: 512, h: 512 };
   const bmp = await createImageBitmap(blob);
   const w = bmp.width, h = bmp.height;
-  if (w <= maxTex && h <= maxTex) { bmp.close(); return { blob, w, h }; }
-  const s = maxTex / Math.max(w, h);
+  if (w <= safeMax && h <= safeMax) { bmp.close(); return { blob, w, h }; }
+  const s = safeMax / Math.max(w, h);
   const nw = Math.max(1, Math.round(w * s)), nh = Math.max(1, Math.round(h * s));
   const cv = document.createElement('canvas'); cv.width = nw; cv.height = nh;
   cv.getContext('2d').drawImage(bmp, 0, 0, nw, nh);
   bmp.close();
   const out = await new Promise(r => cv.toBlob(b => r(b || blob), mime === 'image/png' ? 'image/png' : 'image/jpeg', 0.88));
+  cv.width = 0; cv.height = 0;
   return { blob: out, w: nw, h: nh };
+}
+
+function loadMtlTextureWithCapAndTimeout(url, maxTex, timeoutMs, displayName, isCancelled) {
+  const safeMax = resolveSafeMaxTex(maxTex);
+  if (isCancelled && isCancelled()) return Promise.reject(new DOMException('Loading cancelled', 'AbortError'));
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.decoding = 'async';
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (cancelPoll) clearInterval(cancelPoll);
+      img.onload = null;
+      img.onerror = null;
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try { img.src = ''; } catch (e) {}
+      reject(err);
+    };
+    const timer = setTimeout(() => fail(new Error('MTL texture timeout after ' + timeoutMs + 'ms: ' + displayName)), timeoutMs);
+    const cancelPoll = isCancelled ? setInterval(() => {
+      if (isCancelled()) fail(new DOMException('Loading cancelled', 'AbortError'));
+    }, 150) : null;
+    img.onload = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const origW = img.naturalWidth || img.width || 0;
+      const origH = img.naturalHeight || img.height || 0;
+      if ((origW > safeMax || origH > safeMax) && origW > 0 && origH > 0) {
+        const sc = safeMax / Math.max(origW, origH);
+        const tw = Math.max(1, Math.round(origW * sc));
+        const th = Math.max(1, Math.round(origH * sc));
+        const cv = document.createElement('canvas'); cv.width = tw; cv.height = th;
+        const ctx = cv.getContext('2d');
+        if (ctx) ctx.drawImage(img, 0, 0, tw, th);
+        try { img.src = ''; } catch (e) {}
+        const tex = new THREE.Texture(cv);
+        tex.flipY = true;
+        tex.needsUpdate = true;
+        resolve(tex);
+      } else {
+        const tex = new THREE.Texture(img);
+        tex.flipY = true;
+        tex.needsUpdate = true;
+        resolve(tex);
+      }
+    };
+    img.onerror = () => fail(new Error('Failed to decode MTL texture image: ' + displayName));
+    img.src = url;
+  });
+}
+
+async function preloadMtlMaterialsBatched(opts) {
+  const { mats, resolveTexUrl, urlLabelMap, tab, tile, report, isCancelled } = opts;
+  const matInfo = (mats && mats.materialsInfo) || {};
+  const matNames = Object.keys(matInfo);
+  const refs = [];
+  const uniqueMap = new Map();
+  for (const matName of matNames) {
+    const props = matInfo[matName];
+    if (!props) continue;
+    for (const prop of Object.keys(props)) {
+      if (!MTL_MAP_PROPS.has(prop.toLowerCase())) continue;
+      const rawVal = props[prop];
+      if (!rawVal || typeof rawVal !== 'string') continue;
+      const tp = mats.getTextureParams(rawVal, {});
+      const rawUrl = tp.url ? tp.url.trim() : '';
+      if (!rawUrl) continue;
+      const resolvedUrl = resolveTexUrl(rawUrl) || rawUrl;
+      refs.push({ matName, prop, resolvedUrl });
+      if (!uniqueMap.has(resolvedUrl)) {
+        uniqueMap.set(resolvedUrl, urlLabelMap.get(resolvedUrl) || baseName(rawUrl) || rawUrl);
+      }
+    }
+  }
+  const queue = Array.from(uniqueMap.entries()).map(([resolvedUrl, displayName]) => ({ resolvedUrl, displayName }));
+  const totalUnique = queue.length;
+  const loadedTextures = new Map();
+  const failedUrls = new Set();
+  let settledCount = 0;
+  let nextIdx = 0;
+  const checkCancel = () => {
+    if (isCancelled && isCancelled()) throw new DOMException('Loading cancelled', 'AbortError');
+  };
+  if (totalUnique > 0) {
+    const concurrency = resolveMtlConcurrency(getThrottleConfig());
+    const runWorker = async () => {
+      while (true) {
+        checkCancel();
+        const myIdx = nextIdx;
+        if (myIdx >= totalUnique) break;
+        nextIdx += 1;
+        const item = queue[myIdx];
+        const cfgNow = getThrottleConfig();
+        const safeMax = resolveSafeMaxTex(cfgNow.maxTex);
+        report(72 + Math.round((settledCount / totalUnique) * 5), '[' + tile.objName + '] [upload] Preloading MTL texture (' + Math.min(settledCount + 1, totalUnique) + '/' + totalUnique + ') · ' + item.displayName);
+        try {
+          const tex = await loadMtlTextureWithCapAndTimeout(item.resolvedUrl, safeMax, MTL_TEXTURE_TIMEOUT_MS, item.displayName, isCancelled);
+          checkCancel();
+          loadedTextures.set(item.resolvedUrl, tex);
+        } catch (texErr) {
+          if (texErr && texErr.name === 'AbortError') throw texErr;
+          failedUrls.add(item.resolvedUrl);
+          const timedOut = texErr && /timeout/i.test(texErr.message || '');
+          tab.issues.push(makeIssue(
+            'warning',
+            'MISSING_TEXTURE',
+            tile.objName,
+            timedOut ? 'MTL 貼圖上傳逾時（已跳過）' : 'MTL 貼圖載入失敗（已跳過）',
+            timedOut
+              ? '貼圖「' + item.displayName + '」超過 ' + Math.round(MTL_TEXTURE_TIMEOUT_MS / 1000) + 's 仍未完成載入／解碼，已跳過並改用純色以免卡死。'
+              : '貼圖「' + item.displayName + '」在建立 WebGL Texture 時發生錯誤，已跳過並改用純色。',
+            '建議切換至「Power Save」降低貼圖尺寸上限，或檢查該貼圖檔是否過大／損毀。',
+            texErr && texErr.message ? texErr.message : String(texErr),
+            tile.id
+          ));
+        }
+        settledCount += 1;
+        report(72 + Math.round((settledCount / totalUnique) * 5), '[' + tile.objName + '] [upload] Preloaded MTL texture (' + settledCount + '/' + totalUnique + ') · ' + item.displayName);
+        await yieldForPaint();
+      }
+    };
+    try {
+      const workers = [];
+      for (let w = 0; w < Math.min(concurrency, totalUnique); w++) workers.push(runWorker());
+      await Promise.all(workers);
+    } catch (err) {
+      loadedTextures.forEach((tex) => { try { tex.dispose(); } catch (e) {} });
+      loadedTextures.clear();
+      throw err;
+    }
+  }
+  for (const ref of refs) {
+    if (failedUrls.has(ref.resolvedUrl) || !loadedTextures.has(ref.resolvedUrl)) {
+      const props = matInfo[ref.matName];
+      if (props && ref.prop in props) delete props[ref.prop];
+    }
+  }
+  let dummyTex = null;
+  mats.loadTexture = (url, mapping) => {
+    const resolved = loadedTextures.has(url) ? url : resolveTexUrl(url);
+    const cached = loadedTextures.get(resolved);
+    if (cached) {
+      if (mapping !== undefined) cached.mapping = mapping;
+      return cached;
+    }
+    if (!dummyTex) dummyTex = new THREE.Texture();
+    return dummyTex;
+  };
+  for (let i = 0; i < matNames.length; i++) {
+    checkCancel();
+    mats.create(matNames[i]);
+    if ((i + 1) % 16 === 0 && i + 1 < matNames.length) await yieldForPaint();
+  }
 }
 
 async function quickPreviewTileForTab(tab, tile) {
@@ -1827,9 +2002,9 @@ async function quickPreviewTileForTab(tab, tile) {
   return stats;
 }
 
-async function loadSingleTileForTab(tab, tile, onSubProgress) {
+async function loadSingleTileForTab(tab, tile, onSubProgress, isCancelled) {
   if (!tab.source || tab.loadedAssets.has(tile.id)) return;
-  const pathMap = new Map(), baseMap = new Map(), blobUrls = [];
+  const pathMap = new Map(), baseMap = new Map(), urlLabelMap = new Map(), blobUrls = [];
   const maps = tab.assetMaps;
   const yielder = createTimeSliceYielder();
   const report = (pct, step) => {
@@ -1880,6 +2055,7 @@ async function loadSingleTileForTab(tab, tile, onSubProgress) {
       texBytes += Math.round(w * h * 4 * 1.33);
       const url = URL.createObjectURL(blob);
       blobUrls.push(url);
+      urlLabelMap.set(url, baseName(p));
       pathMap.set(normPath(p), url);
       if (!baseMap.has(baseName(p))) baseMap.set(baseName(p), url);
     }
@@ -1925,10 +2101,19 @@ async function loadSingleTileForTab(tab, tile, onSubProgress) {
       .join('\\n');
     try {
       mats = new MTLLoader(manager).parse(cleanedMtl, '');
-      report(75, '[' + tile.objName + '] [upload] Preloading MTL textures for WebGL');
+      report(72, '[' + tile.objName + '] [upload] Preloading MTL textures for WebGL');
       await yieldForPaint();
-      mats.preload();
+      await preloadMtlMaterialsBatched({
+        mats,
+        resolveTexUrl,
+        urlLabelMap,
+        tab,
+        tile,
+        report,
+        isCancelled,
+      });
     } catch (mtlErr) {
+      if (mtlErr && mtlErr.name === 'AbortError') throw mtlErr;
       tab.issues.push(makeIssue('warning', 'MISSING_MTL', tile.objName, '.mtl 材質解析失敗', '讀取「' + mtlPaths[0] + '」失敗，模型將以預設灰白色顯示。', '請確認 .mtl 檔案格式正確。', mtlErr.message || String(mtlErr), tile.id));
     }
   }
@@ -2120,10 +2305,11 @@ async function indexAndLoadSource(tab, source, skippedCount, initialLoadLimit) {
         const span = 75 / targetCount;
         const pct = Math.min(98, Math.round(base + ((subPct - 30) / 70) * span));
         setTabProgress(tab, pct, tileTag + ' ' + subStep);
-      });
+      }, () => tab.loadGen !== runGen || tab.status !== 'loading');
       tab.failedIds.delete(curTile.id);
       loadedCount++;
     } catch (tileErr) {
+      if (tileErr && tileErr.name === 'AbortError') return;
       if (isPermissionErr(tileErr) && loadedCount === 0) throw tileErr;
       tab.failedIds.add(curTile.id);
       const ci = classifyErr(tileErr, curTile.objName, 'tile-load', { fileSizeBytes: tab.archiveBytes, isZip64: tab.isZip64, engine: tab.zipEngine });

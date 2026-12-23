@@ -95,6 +95,409 @@ function yieldForPaint(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+export const MTL_TEXTURE_TIMEOUT_MS = 8000;
+export const SAFE_MAX_TEXTURE_PX = 2048;
+
+const MTL_MAP_PROP_NAMES = new Set([
+  'map_ka',
+  'map_kd',
+  'map_ks',
+  'map_ke',
+  'map_ns',
+  'map_d',
+  'map_bump',
+  'bump',
+  'disp',
+  'decal',
+  'refl',
+  'norm',
+]);
+
+/**
+ * Clamp any texture dimension ceiling so WebGL drivers never stall on >2048px maps.
+ */
+export function resolveSafeTextureMaxSize(modeMaxSize: number): number {
+  if (!Number.isFinite(modeMaxSize) || modeMaxSize <= 0) {
+    return SAFE_MAX_TEXTURE_PX;
+  }
+  return Math.max(64, Math.min(SAFE_MAX_TEXTURE_PX, Math.round(modeMaxSize)));
+}
+
+/**
+ * Cap MTL preload/upload concurrency to 1 (power-save) or at most 2 (balanced/turbo)
+ * so mobile GPUs and main threads never stall from Promise.all bursts.
+ */
+export function resolveMtlUploadConcurrency(
+  cfg: Pick<ThrottleConfig, 'mode' | 'textureBatchSize'>,
+): number {
+  if (cfg.mode === 'power-save') return 1;
+  const raw = Number.isFinite(cfg.textureBatchSize) ? Math.floor(cfg.textureBatchSize) : 1;
+  return Math.max(1, Math.min(2, raw));
+}
+
+/**
+ * Compute aspect-preserving target dimensions capped within maxSize.
+ */
+export function computeDownscaledDimensions(
+  width: number,
+  height: number,
+  maxSize: number,
+): { width: number; height: number; scaled: boolean } {
+  const safeMax = Math.max(1, Math.round(maxSize));
+  const w = Math.max(1, Math.round(width));
+  const h = Math.max(1, Math.round(height));
+  if (w <= safeMax && h <= safeMax) {
+    return { width: w, height: h, scaled: false };
+  }
+  const scale = safeMax / Math.max(w, h);
+  return {
+    width: Math.max(1, Math.round(w * scale)),
+    height: Math.max(1, Math.round(h * scale)),
+    scaled: true,
+  };
+}
+
+/**
+ * Race a promise against a timeout (ms) and optional AbortSignal, cleaning up listeners/timers.
+ */
+export function raceWithTimeout<T>(
+  task: Promise<T>,
+  timeoutMs: number,
+  label: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('Loading cancelled', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      fn();
+    };
+    const onAbort = () => {
+      finish(() => reject(new DOMException('Loading cancelled', 'AbortError')));
+    };
+    const timer = setTimeout(() => {
+      finish(() => reject(new Error(`MTL texture timeout after ${timeoutMs}ms: ${label}`)));
+    }, timeoutMs);
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    task.then(
+      (val) => finish(() => resolve(val)),
+      (err) => finish(() => reject(err)),
+    );
+  });
+}
+
+function isTimeoutError(err: unknown): boolean {
+  return err instanceof Error && /timeout/i.test(err.message);
+}
+
+/**
+ * Decode an image URL into a THREE.Texture with a strict pixel ceiling (<= safeMax)
+ * and per-texture timeout/abort cancellation. Uses HTMLImageElement so orientation
+ * matches Three.js TextureLoader (flipY = true) across desktop and mobile browsers.
+ */
+async function loadTextureWithTimeoutAndCap(
+  url: string,
+  maxSize: number,
+  timeoutMs: number,
+  displayName: string,
+  signal?: AbortSignal,
+): Promise<THREE.Texture> {
+  if (signal?.aborted) {
+    throw new DOMException('Loading cancelled', 'AbortError');
+  }
+  const safeMax = resolveSafeTextureMaxSize(maxSize);
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  img.decoding = 'async';
+
+  const decodePromise = new Promise<HTMLImageElement>((resolve, reject) => {
+    img.onload = () => {
+      img.onload = null;
+      img.onerror = null;
+      resolve(img);
+    };
+    img.onerror = () => {
+      img.onload = null;
+      img.onerror = null;
+      reject(new Error(`Failed to decode MTL texture image: ${displayName}`));
+    };
+    img.src = url;
+  });
+
+  let loadedImg: HTMLImageElement;
+  try {
+    loadedImg = await raceWithTimeout(decodePromise, timeoutMs, displayName, signal);
+  } catch (err) {
+    img.onload = null;
+    img.onerror = null;
+    try {
+      img.src = '';
+    } catch {
+      // Ignore browser quirks when resetting cancelled image src
+    }
+    throw err;
+  }
+
+  const origW = loadedImg.naturalWidth || loadedImg.width || 0;
+  const origH = loadedImg.naturalHeight || loadedImg.height || 0;
+  const dims = computeDownscaledDimensions(origW || 1, origH || 1, safeMax);
+
+  if (dims.scaled && origW > 0 && origH > 0) {
+    const canvas = document.createElement('canvas');
+    canvas.width = dims.width;
+    canvas.height = dims.height;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(loadedImg, 0, 0, dims.width, dims.height);
+    }
+    try {
+      loadedImg.src = '';
+    } catch {
+      // Ignore
+    }
+    const texture = new THREE.Texture(canvas);
+    texture.flipY = true;
+    texture.needsUpdate = true;
+    return texture;
+  }
+
+  const texture = new THREE.Texture(loadedImg);
+  texture.flipY = true;
+  texture.needsUpdate = true;
+  return texture;
+}
+
+export interface MtlPreloadOptions {
+  materials: MTLLoader.MaterialCreator;
+  registry: TextureUrlRegistry;
+  urlLabelMap: Map<string, string>;
+  tileId: string;
+  tileName: string;
+  getThrottle: () => ThrottleConfig;
+  onProgress?: (update: LoadProgressUpdate) => void;
+  tileIssues: TileDiagnosticIssue[];
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  maxTexturePx?: number;
+  loadTextureFn?: (
+    url: string,
+    maxSize: number,
+    timeoutMs: number,
+    displayName: string,
+    signal?: AbortSignal,
+  ) => Promise<THREE.Texture>;
+}
+
+/**
+ * Batched streaming replacement for synchronous MTLLoader.MaterialCreator.preload().
+ * - Limits concurrency to 1 (power-save) or 2 (balanced/turbo).
+ * - Enforces <= 2048px downsample ceiling before building THREE.Texture.
+ * - Times out individual slow/hung textures (default 8s) and skips them cleanly.
+ * - Yields one tick (setTimeout(0)) after every texture so UI/Cancel stay responsive.
+ * - Reports fine-grained progress: `(i/total) · filename`.
+ */
+export async function preloadMtlMaterialsBatched(opts: MtlPreloadOptions): Promise<{
+  loadedCount: number;
+  skippedCount: number;
+  totalUnique: number;
+}> {
+  const {
+    materials,
+    registry,
+    urlLabelMap,
+    tileId,
+    tileName,
+    getThrottle,
+    onProgress,
+    tileIssues,
+    signal,
+    timeoutMs = MTL_TEXTURE_TIMEOUT_MS,
+    maxTexturePx,
+    loadTextureFn = loadTextureWithTimeoutAndCap,
+  } = opts;
+
+  const checkAborted = () => {
+    if (signal?.aborted) {
+      throw new DOMException('Loading cancelled', 'AbortError');
+    }
+  };
+
+  type MatEntryRef = { matName: string; prop: string; resolvedUrl: string };
+  const matInfo = (materials as unknown as {
+    materialsInfo?: Record<string, Record<string, string>>;
+  }).materialsInfo || {};
+  const matNames = Object.keys(matInfo);
+  const refs: MatEntryRef[] = [];
+  const uniqueMap = new Map<string, string>(); // resolvedUrl -> displayName
+
+  for (const matName of matNames) {
+    const props = matInfo[matName];
+    if (!props) continue;
+    for (const prop of Object.keys(props)) {
+      if (!MTL_MAP_PROP_NAMES.has(prop.toLowerCase())) continue;
+      const rawVal = props[prop];
+      if (!rawVal || typeof rawVal !== 'string') continue;
+      const texParams = materials.getTextureParams(rawVal, {});
+      const rawUrl = texParams.url ? texParams.url.trim() : '';
+      if (!rawUrl) continue;
+      const resolvedUrl = registry.resolve(rawUrl);
+      refs.push({ matName, prop, resolvedUrl });
+      if (!uniqueMap.has(resolvedUrl)) {
+        const displayName = urlLabelMap.get(resolvedUrl) || getBaseName(rawUrl) || rawUrl;
+        uniqueMap.set(resolvedUrl, displayName);
+      }
+    }
+  }
+
+  const queue = Array.from(uniqueMap.entries()).map(([resolvedUrl, displayName]) => ({
+    resolvedUrl,
+    displayName,
+  }));
+  const totalUnique = queue.length;
+  const loadedTextures = new Map<string, THREE.Texture>();
+  const failedUrls = new Set<string>();
+  let settledCount = 0;
+  let skippedCount = 0;
+  let nextIdx = 0;
+
+  if (totalUnique > 0) {
+    const cfgStart = getThrottle();
+    const concurrency = resolveMtlUploadConcurrency(cfgStart);
+
+    const runWorker = async () => {
+      while (true) {
+        checkAborted();
+        const myIdx = nextIdx;
+        if (myIdx >= totalUnique) break;
+        nextIdx += 1;
+
+        const item = queue[myIdx];
+        const cfgNow = getThrottle();
+        const safeMax = resolveSafeTextureMaxSize(
+          maxTexturePx !== undefined ? maxTexturePx : cfgNow.maxTextureSize,
+        );
+
+        onProgress?.({
+          percent: 72 + Math.round((settledCount / totalUnique) * 5),
+          step: `[${tileName}] [upload] Preloading MTL texture (${Math.min(settledCount + 1, totalUnique)}/${totalUnique}) · ${item.displayName}`,
+        });
+
+        try {
+          const tex = await loadTextureFn(
+            item.resolvedUrl,
+            safeMax,
+            timeoutMs,
+            item.displayName,
+            signal,
+          );
+          checkAborted();
+          loadedTextures.set(item.resolvedUrl, tex);
+        } catch (texErr) {
+          if ((texErr as Error)?.name === 'AbortError' || signal?.aborted) {
+            throw new DOMException('Loading cancelled', 'AbortError');
+          }
+          failedUrls.add(item.resolvedUrl);
+          skippedCount += 1;
+          const detail = texErr instanceof Error ? texErr.message : String(texErr);
+          const timedOut = isTimeoutError(texErr);
+          tileIssues.push(
+            createDiagnosticIssue({
+              severity: 'warning',
+              code: 'MISSING_TEXTURE',
+              tileId,
+              tileName,
+              title: timedOut ? 'MTL 貼圖上傳逾時（已跳過）' : 'MTL 貼圖載入失敗（已跳過）',
+              reason: timedOut
+                ? `貼圖「${item.displayName}」超過 ${Math.round(timeoutMs / 1000)}s 仍未完成載入／解碼，已跳過並改用純色以免卡死。`
+                : `貼圖「${item.displayName}」在建立 WebGL Texture 時發生錯誤，已跳過並改用純色。`,
+              suggestion: '建議切換至「Power Save」降低貼圖尺寸上限，或檢查該貼圖檔是否過大／損毀。',
+              detail,
+            }),
+          );
+        }
+
+        settledCount += 1;
+        onProgress?.({
+          percent: 72 + Math.round((settledCount / totalUnique) * 5),
+          step: `[${tileName}] [upload] Preloaded MTL texture (${settledCount}/${totalUnique}) · ${item.displayName}`,
+        });
+        // Always yield one tick after each texture so Cancel clicks and repaints fire cleanly
+        await yieldForPaint();
+      }
+    };
+
+    try {
+      const workers: Promise<void>[] = [];
+      for (let w = 0; w < Math.min(concurrency, totalUnique); w++) {
+        workers.push(runWorker());
+      }
+      await Promise.all(workers);
+    } catch (err) {
+      // Dispose any textures pre-warmed before abort/failure
+      loadedTextures.forEach((tex) => {
+        try {
+          tex.dispose();
+        } catch {
+          // Ignore dispose error
+        }
+      });
+      loadedTextures.clear();
+      throw err;
+    }
+  }
+
+  // Strip failed/timed-out texture entries so MTLLoader falls back cleanly to solid colors
+  for (const ref of refs) {
+    if (failedUrls.has(ref.resolvedUrl) || !loadedTextures.has(ref.resolvedUrl)) {
+      const props = matInfo[ref.matName];
+      if (props && ref.prop in props) {
+        delete props[ref.prop];
+      }
+    }
+  }
+
+  // Override loadTexture so materials.create() only consumes pre-warmed cached textures
+  // and never fires unthrottled TextureLoader.load() bursts.
+  const fallbackTexRef: { tex: THREE.Texture | null } = { tex: null };
+  (materials as unknown as {
+    loadTexture: (url: string, mapping?: THREE.Mapping) => THREE.Texture;
+  }).loadTexture = (url: string, mapping?: THREE.Mapping): THREE.Texture => {
+    const resolved = loadedTextures.has(url) ? url : registry.resolve(url);
+    const cached = loadedTextures.get(resolved);
+    if (cached) {
+      if (mapping !== undefined) cached.mapping = mapping;
+      return cached;
+    }
+    if (!fallbackTexRef.tex) {
+      fallbackTexRef.tex = new THREE.Texture();
+    }
+    return fallbackTexRef.tex;
+  };
+
+  // Pre-build cached materials in chunks so OBJLoader hits this.materials[mn] immediately
+  for (let i = 0; i < matNames.length; i++) {
+    checkAborted();
+    materials.create(matNames[i]);
+    if ((i + 1) % 16 === 0 && i + 1 < matNames.length) {
+      await yieldForPaint();
+    }
+  }
+
+  return {
+    loadedCount: loadedTextures.size,
+    skippedCount,
+    totalUnique,
+  };
+}
+
 export interface LoadedTileAsset {
   tileId: string;
   object: THREE.Object3D;
@@ -176,6 +579,7 @@ async function maybeDownscaleBlob(
   maxSize: number,
   mimeType: string,
 ): Promise<{ blob: Blob; width: number; height: number }> {
+  const safeMax = resolveSafeTextureMaxSize(maxSize);
   if (typeof createImageBitmap !== 'function') {
     return { blob, width: 512, height: 512 };
   }
@@ -184,21 +588,18 @@ async function maybeDownscaleBlob(
   const origW = bitmap.width;
   const origH = bitmap.height;
 
-  if (origW <= maxSize && origH <= maxSize) {
+  const dims = computeDownscaledDimensions(origW, origH, safeMax);
+  if (!dims.scaled) {
     bitmap.close();
     return { blob, width: origW, height: origH };
   }
 
-  const scale = maxSize / Math.max(origW, origH);
-  const targetW = Math.max(1, Math.round(origW * scale));
-  const targetH = Math.max(1, Math.round(origH * scale));
-
   const canvas = document.createElement('canvas');
-  canvas.width = targetW;
-  canvas.height = targetH;
+  canvas.width = dims.width;
+  canvas.height = dims.height;
   const ctx = canvas.getContext('2d');
   if (ctx) {
-    ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+    ctx.drawImage(bitmap, 0, 0, dims.width, dims.height);
   }
   bitmap.close();
 
@@ -209,8 +610,11 @@ async function maybeDownscaleBlob(
       0.88,
     );
   });
+  // Release backing store immediately on mobile WebKit/Chromium
+  canvas.width = 0;
+  canvas.height = 0;
 
-  return { blob: resizedBlob, width: targetW, height: targetH };
+  return { blob: resizedBlob, width: dims.width, height: dims.height };
 }
 
 /**
@@ -1032,6 +1436,7 @@ export async function loadTileIntoBundle(
   }
 
   const registry = new TextureUrlRegistry();
+  const urlLabelMap = new Map<string, string>();
   const checkAborted = () => {
     if (signal?.aborted) {
       registry.revokeAll();
@@ -1138,6 +1543,7 @@ export async function loadTileIntoBundle(
             textureDims.push({ width, height });
             const blobUrl = URL.createObjectURL(finalBlob);
             registry.register(texPath, blobUrl);
+            urlLabelMap.set(blobUrl, texName);
           } catch (texErr) {
             if ((texErr as Error)?.name === 'AbortError') throw texErr;
             if (bundle.source.kind === 'folder' && isFilePermissionError(texErr)) {
@@ -1199,10 +1605,24 @@ export async function loadTileIntoBundle(
           .join('\n');
         const mtlLoader = new MTLLoader(manager);
         materials = mtlLoader.parse(cleanedMtl, '');
-        onProgress?.({ percent: 75, step: `[${tile.objName}] [upload] Preloading MTL textures for WebGL` });
+        onProgress?.({
+          percent: 72,
+          step: `[${tile.objName}] [upload] Preloading MTL textures for WebGL`,
+        });
         await yieldForPaint();
-        materials.preload();
+        await preloadMtlMaterialsBatched({
+          materials,
+          registry,
+          urlLabelMap,
+          tileId: tile.id,
+          tileName: tile.objName,
+          getThrottle,
+          onProgress,
+          tileIssues,
+          signal,
+        });
       } catch (mtlErr) {
+        if ((mtlErr as Error)?.name === 'AbortError') throw mtlErr;
         const detail = mtlErr instanceof Error ? mtlErr.message : String(mtlErr);
         tileIssues.push(
           createDiagnosticIssue({

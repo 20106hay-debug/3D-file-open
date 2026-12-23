@@ -985,3 +985,138 @@ test('17. Monotonic progress reporter clamps regressions, resets cleanly, and su
   assert.ok(drawerSrc.includes('data-testid="drawer-load-progress"'), 'TileDrawer must show batch/tile load progress banner');
   assert.ok(appSrc.includes('resetProgress: true'), 'App.tsx must pass explicit resetProgress on Cancel/new load');
 });
+
+test('18. MTL batched texture preload caps concurrency <= 2, caps size <= 2048px, skips timeouts, and syncs standalone HTML', async () => {
+  const {
+    MTL_TEXTURE_TIMEOUT_MS,
+    SAFE_MAX_TEXTURE_PX,
+    resolveSafeTextureMaxSize,
+    resolveMtlUploadConcurrency,
+    computeDownscaledDimensions,
+    preloadMtlMaterialsBatched,
+    raceWithTimeout,
+  } = await import('./zipSceneLoader');
+  const THREE = await import('three');
+  const { MTLLoader } = await import('three/examples/jsm/loaders/MTLLoader.js');
+
+  assert.equal(MTL_TEXTURE_TIMEOUT_MS, 8000);
+  assert.equal(SAFE_MAX_TEXTURE_PX, 2048);
+
+  // 1. Concurrency caps strictly at 1 (power-save) or <= 2 (balanced/turbo)
+  assert.equal(resolveMtlUploadConcurrency({ mode: 'power-save', textureBatchSize: 1 }), 1);
+  assert.equal(resolveMtlUploadConcurrency({ mode: 'power-save', textureBatchSize: 8 }), 1);
+  assert.equal(resolveMtlUploadConcurrency({ mode: 'balanced', textureBatchSize: 3 }), 2);
+  assert.equal(resolveMtlUploadConcurrency({ mode: 'turbo', textureBatchSize: 8 }), 2);
+
+  // 2. Dimension ceiling strictly caps at <= 2048px (or lower mode cap)
+  assert.equal(resolveSafeTextureMaxSize(4096), 2048);
+  assert.equal(resolveSafeTextureMaxSize(1024), 1024);
+  assert.equal(resolveSafeTextureMaxSize(512), 512);
+  assert.deepEqual(computeDownscaledDimensions(4096, 2048, resolveSafeTextureMaxSize(4096)), {
+    width: 2048,
+    height: 1024,
+    scaled: true,
+  });
+  assert.deepEqual(computeDownscaledDimensions(4096, 4096, resolveSafeTextureMaxSize(1024)), {
+    width: 1024,
+    height: 1024,
+    scaled: true,
+  });
+  assert.deepEqual(computeDownscaledDimensions(1024, 512, 2048), {
+    width: 1024,
+    height: 512,
+    scaled: false,
+  });
+
+  // 3. raceWithTimeout rejects cleanly when slow task exceeds timeoutMs
+  await assert.rejects(
+    () => raceWithTimeout(new Promise(() => {}), 30, 'hung_tile.jpg'),
+    /timeout after 30ms: hung_tile\.jpg/i,
+  );
+
+  // 4. preloadMtlMaterialsBatched enforces concurrency <= 2, skips timeout cleanly, emits (i/total) · filename
+  const mtlText = [
+    'newmtl MatA',
+    'Kd 0.8 0.8 0.8',
+    'map_Kd tex_a.jpg',
+    'newmtl MatB',
+    'Kd 0.7 0.7 0.7',
+    'map_Kd tex_hung.jpg',
+    'newmtl MatC',
+    'Kd 0.6 0.6 0.6',
+    'map_Kd tex_c.jpg',
+    'newmtl MatD',
+    'Kd 0.5 0.5 0.5',
+    'map_Kd tex_d.jpg',
+  ].join('\n');
+
+  const materials = new MTLLoader().parse(mtlText, '');
+  const registry = new TextureUrlRegistry();
+  const urlLabelMap = new Map<string, string>();
+  for (const name of ['tex_a.jpg', 'tex_hung.jpg', 'tex_c.jpg', 'tex_d.jpg']) {
+    const fakeBlobUrl = `blob:test/${name}`;
+    registry.register(name, fakeBlobUrl);
+    urlLabelMap.set(fakeBlobUrl, name);
+  }
+
+  let activeInFlight = 0;
+  let peakInFlight = 0;
+  const progressSteps: string[] = [];
+  const tileIssues: import('./tileDiagnostics').TileDiagnosticIssue[] = [];
+
+  const result = await preloadMtlMaterialsBatched({
+    materials,
+    registry,
+    urlLabelMap,
+    tileId: 'tile-290',
+    tileName: 'Tile_+290_+092.obj',
+    getThrottle: () => getThrottleConfig('turbo', 1, false),
+    onProgress: (u) => progressSteps.push(u.step),
+    tileIssues,
+    timeoutMs: 40,
+    loadTextureFn: async (url, maxSize, timeoutMs, displayName, signal) => {
+      activeInFlight += 1;
+      peakInFlight = Math.max(peakInFlight, activeInFlight);
+      try {
+        assert.ok(maxSize <= 2048, `Expected maxSize <= 2048, got ${maxSize}`);
+        if (displayName === 'tex_hung.jpg') {
+          await raceWithTimeout(new Promise(() => {}), timeoutMs, displayName, signal);
+        }
+        await new Promise((r) => setTimeout(r, 10));
+        return new THREE.Texture();
+      } finally {
+        activeInFlight -= 1;
+      }
+    },
+  });
+
+  assert.equal(result.totalUnique, 4);
+  assert.equal(result.loadedCount, 3);
+  assert.equal(result.skippedCount, 1);
+  assert.ok(peakInFlight <= 2, `Expected peak concurrency <= 2, got ${peakInFlight}`);
+  assert.equal(tileIssues.length, 1);
+  assert.equal(tileIssues[0].code, 'MISSING_TEXTURE');
+  assert.ok(tileIssues[0].reason.includes('tex_hung.jpg'));
+  assert.ok(progressSteps.some((s) => /\(1\/4\) · tex_/.test(s)), 'Progress must include (1/4) · filename');
+  assert.ok(progressSteps.some((s) => /\(4\/4\) · tex_/.test(s)), 'Progress must include (4/4) · filename');
+  // MatB's timed-out map_Kd was stripped so it renders cleanly with solid color
+  const matB = materials.materials.MatB as import('three').MeshPhongMaterial | undefined;
+  const matA = materials.materials.MatA as import('three').MeshPhongMaterial | undefined;
+  assert.equal(matB?.map ?? null, null);
+  assert.ok(matA?.map instanceof THREE.Texture);
+
+  // 5. Static parity check: no synchronous preload() call left in app loader or standalone HTML
+  const fs = await import('fs');
+  const loaderSrc = fs.readFileSync('src/utils/zipSceneLoader.ts', 'utf-8');
+  const standaloneHtml = fs.readFileSync('public/csdi-3d-viewer.html', 'utf-8');
+
+  assert.ok(!/\bmaterials\.preload\(\)/.test(loaderSrc), 'zipSceneLoader.ts must not call synchronous materials.preload()');
+  assert.ok(!/\bmats\.preload\(\)/.test(standaloneHtml), 'public/csdi-3d-viewer.html must not call synchronous mats.preload()');
+  assert.ok(loaderSrc.includes('preloadMtlMaterialsBatched'), 'zipSceneLoader.ts must use preloadMtlMaterialsBatched');
+  assert.ok(standaloneHtml.includes('preloadMtlMaterialsBatched'), 'public/csdi-3d-viewer.html must use preloadMtlMaterialsBatched');
+  assert.ok(loaderSrc.includes('MTL_TEXTURE_TIMEOUT_MS = 8000'));
+  assert.ok(standaloneHtml.includes('MTL_TEXTURE_TIMEOUT_MS = 8000'));
+  assert.ok(loaderSrc.includes('SAFE_MAX_TEXTURE_PX = 2048'));
+  assert.ok(standaloneHtml.includes('SAFE_MAX_TEXTURE_PX = 2048'));
+});
+
