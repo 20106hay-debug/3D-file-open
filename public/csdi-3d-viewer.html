@@ -691,8 +691,24 @@ function createTimeSliceYielder() {
     }
   };
 }
+function waitNextFrameOrTimeout(fallbackMs) {
+  const fb = fallbackMs || 60;
+  return new Promise((res) => {
+    if (typeof requestAnimationFrame !== 'function') { setTimeout(res, 0); return; }
+    let done = false, rafId = 0;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(t);
+      if (typeof cancelAnimationFrame === 'function' && rafId) cancelAnimationFrame(rafId);
+      res();
+    };
+    const t = setTimeout(finish, fb);
+    rafId = requestAnimationFrame(finish);
+  });
+}
 function yieldMain(ms) {
-  return new Promise(res => ms <= 0 ? requestAnimationFrame(res) : setTimeout(() => requestAnimationFrame(res), ms));
+  return ms <= 0 ? waitNextFrameOrTimeout(60) : new Promise(res => setTimeout(() => waitNextFrameOrTimeout(60).then(res), ms));
 }
 function fmtBytes(b) {
   if (!b || b <= 0) return '0 KB';
@@ -1798,8 +1814,29 @@ function applyWireframe(root, enabled) {
 }
 
 const MTL_TEXTURE_TIMEOUT_MS = 8000;
+const POST_MTL_STAGE_TIMEOUT_MS = 15000;
 const SAFE_MAX_TEXTURE_PX = 2048;
 const MTL_MAP_PROPS = new Set(['map_ka', 'map_kd', 'map_ks', 'map_ke', 'map_ns', 'map_d', 'map_bump', 'bump', 'disp', 'decal', 'refl', 'norm']);
+
+function createStageWatchdog(initialStage, timeoutMs, onStall) {
+  let currentStage = initialStage, startMs = Date.now(), cleared = false, timer = null;
+  const arm = () => {
+    if (timer) clearTimeout(timer);
+    if (cleared) return;
+    timer = setTimeout(() => {
+      timer = null;
+      if (cleared) return;
+      const elapsed = Date.now() - startMs;
+      try { console.warn('[CSDI-3D] Stage watchdog (> ' + timeoutMs + 'ms): ' + currentStage + ' (' + Math.round(elapsed / 1000) + 's)'); } catch (e) {}
+      onStall(currentStage, elapsed);
+    }, timeoutMs);
+  };
+  arm();
+  return {
+    stage(next) { if (cleared) return; currentStage = next; startMs = Date.now(); arm(); },
+    clear() { cleared = true; if (timer) { clearTimeout(timer); timer = null; } }
+  };
+}
 
 function resolveSafeMaxTex(maxTex) {
   if (!Number.isFinite(maxTex) || maxTex <= 0) return SAFE_MAX_TEXTURE_PX;
@@ -1911,6 +1948,15 @@ async function preloadMtlMaterialsBatched(opts) {
   const failedUrls = new Set();
   let settledCount = 0;
   let nextIdx = 0;
+  let dummyTex = null;
+  let texturesDisposed = false;
+  const disposeTextures = () => {
+    if (texturesDisposed) return;
+    texturesDisposed = true;
+    loadedTextures.forEach((tex) => { try { tex.dispose(); } catch (e) {} });
+    loadedTextures.clear();
+    if (dummyTex) { try { dummyTex.dispose(); } catch (e) {} dummyTex = null; }
+  };
   const checkCancel = () => {
     if (isCancelled && isCancelled()) throw new DOMException('Loading cancelled', 'AbortError');
   };
@@ -1957,33 +2003,46 @@ async function preloadMtlMaterialsBatched(opts) {
       for (let w = 0; w < Math.min(concurrency, totalUnique); w++) workers.push(runWorker());
       await Promise.all(workers);
     } catch (err) {
-      loadedTextures.forEach((tex) => { try { tex.dispose(); } catch (e) {} });
-      loadedTextures.clear();
+      disposeTextures();
       throw err;
     }
   }
-  for (const ref of refs) {
-    if (failedUrls.has(ref.resolvedUrl) || !loadedTextures.has(ref.resolvedUrl)) {
-      const props = matInfo[ref.matName];
-      if (props && ref.prop in props) delete props[ref.prop];
-    }
-  }
-  let dummyTex = null;
-  mats.loadTexture = (url, mapping) => {
-    const resolved = loadedTextures.has(url) ? url : resolveTexUrl(url);
-    const cached = loadedTextures.get(resolved);
-    if (cached) {
-      if (mapping !== undefined) cached.mapping = mapping;
-      return cached;
-    }
-    if (!dummyTex) dummyTex = new THREE.Texture();
-    return dummyTex;
-  };
-  for (let i = 0; i < matNames.length; i++) {
+  try {
     checkCancel();
-    mats.create(matNames[i]);
-    if ((i + 1) % 16 === 0 && i + 1 < matNames.length) await yieldForPaint();
+    for (const ref of refs) {
+      if (failedUrls.has(ref.resolvedUrl) || !loadedTextures.has(ref.resolvedUrl)) {
+        const props = matInfo[ref.matName];
+        if (props && ref.prop in props) delete props[ref.prop];
+      }
+    }
+    mats.loadTexture = (url, mapping) => {
+      const resolved = loadedTextures.has(url) ? url : resolveTexUrl(url);
+      const cached = loadedTextures.get(resolved);
+      if (cached) {
+        if (mapping !== undefined) cached.mapping = mapping;
+        return cached;
+      }
+      if (!dummyTex) dummyTex = new THREE.Texture();
+      return dummyTex;
+    };
+    const totalMats = matNames.length;
+    if (totalMats > 0) {
+      report(77, '[' + tile.objName + '] [upload] Assigning materials (0/' + totalMats + ')');
+      await yieldForPaint();
+    }
+    for (let i = 0; i < totalMats; i++) {
+      checkCancel();
+      mats.create(matNames[i]);
+      if ((i + 1) % 16 === 0 || i + 1 === totalMats) {
+        report(77, '[' + tile.objName + '] [upload] Assigning materials (' + (i + 1) + '/' + totalMats + ') · ' + matNames[i]);
+        await yieldForPaint();
+      }
+    }
+  } catch (err) {
+    disposeTextures();
+    throw err;
   }
+  return { disposeTextures };
 }
 
 async function quickPreviewTileForTab(tab, tile) {
@@ -2072,93 +2131,141 @@ async function loadSingleTileForTab(tab, tile, onSubProgress, isCancelled) {
   });
 
   let mats = null;
-  if (rawMtlText) {
-    report(72, '[' + tile.objName + '] [parse] Parsing MTL materials');
-    const resolveTexUrl = (url) => {
-      if (!url || url.startsWith('blob:') || url.startsWith('data:')) return url;
-      const clean = url.split('?')[0].split('#')[0];
-      const np = normPath(clean);
-      if (pathMap.has(np)) return pathMap.get(np);
-      return baseMap.get(baseName(clean)) || '';
-    };
-    const cleanedMtl = normalizeMtl(rawMtlText)
-      .split(/\r?\n/)
-      .filter((line) => {
-        const m = line.trim().match(/^(?:map_ka|map_kd|map_ks|map_ke|map_ns|map_d|map_bump|bump|disp|decal|refl|norm)\s+(.+)$/i);
-        if (!m || !m[1]) return true;
-        const toks = m[1].trim().split(/\s+/);
-        let i = 0;
-        while (i < toks.length - 1) {
-          if (toks[i] === '-s' || toks[i] === '-o' || toks[i] === '-t') i += 4;
-          else if (toks[i] === '-mm') i += 3;
-          else if (toks[i].startsWith('-')) i += 2;
-          else break;
-        }
-        const resolved = resolveTexUrl(toks.slice(Math.min(i, toks.length - 1)).join(' '));
-        return resolved.startsWith('blob:') || resolved.startsWith('data:');
-      })
-      .join('\n');
-    try {
-      mats = new MTLLoader(manager).parse(cleanedMtl, '');
-      report(72, '[' + tile.objName + '] [upload] Preloading MTL textures for WebGL');
-      await yieldForPaint();
-      await preloadMtlMaterialsBatched({
-        mats,
-        resolveTexUrl,
-        urlLabelMap,
-        tab,
-        tile,
-        report,
-        isCancelled,
+  let disposeMtlTextures = null;
+  let partialModel = null;
+  let watchdog = null;
+  const checkCancel = () => {
+    if (isCancelled && isCancelled()) throw new DOMException('Loading cancelled', 'AbortError');
+  };
+  const armWatchdog = (label, pctHint) => {
+    if (!watchdog) {
+      watchdog = createStageWatchdog(label, POST_MTL_STAGE_TIMEOUT_MS, (stalledStage, elapsedMs) => {
+        const secs = Math.round(elapsedMs / 1000);
+        tab.issues.push(makeIssue('warning', 'TILE_LOAD_ERROR', tile.objName, '子階段逾時警告 (>15s)', '階段「' + stalledStage + '」已執行超過 ' + secs + 's，可能仍在建立大型 Mesh 或被瀏覽器節流。', '可按「Cancel」立即中止並釋放貼圖記憶體。', '', tile.id));
+        report(pctHint, '[' + tile.objName + '] [warn] Slow (>15s): ' + stalledStage + ' · 可按 Cancel 中止');
       });
-    } catch (mtlErr) {
-      if (mtlErr && mtlErr.name === 'AbortError') throw mtlErr;
-      tab.issues.push(makeIssue('warning', 'MISSING_MTL', tile.objName, '.mtl 材質解析失敗', '讀取「' + mtlPaths[0] + '」失敗，模型將以預設灰白色顯示。', '請確認 .mtl 檔案格式正確。', mtlErr.message || String(mtlErr), tile.id));
+    } else {
+      watchdog.stage(label);
     }
+  };
+  try {
+    if (rawMtlText) {
+      report(72, '[' + tile.objName + '] [parse] Parsing MTL materials');
+      const resolveTexUrl = (url) => {
+        if (!url || url.startsWith('blob:') || url.startsWith('data:')) return url;
+        const clean = url.split('?')[0].split('#')[0];
+        const np = normPath(clean);
+        if (pathMap.has(np)) return pathMap.get(np);
+        return baseMap.get(baseName(clean)) || '';
+      };
+      const cleanedMtl = normalizeMtl(rawMtlText)
+        .split(/\r?\n/)
+        .filter((line) => {
+          const m = line.trim().match(/^(?:map_ka|map_kd|map_ks|map_ke|map_ns|map_d|map_bump|bump|disp|decal|refl|norm)\s+(.+)$/i);
+          if (!m || !m[1]) return true;
+          const toks = m[1].trim().split(/\s+/);
+          let i = 0;
+          while (i < toks.length - 1) {
+            if (toks[i] === '-s' || toks[i] === '-o' || toks[i] === '-t') i += 4;
+            else if (toks[i] === '-mm') i += 3;
+            else if (toks[i].startsWith('-')) i += 2;
+            else break;
+          }
+          const resolved = resolveTexUrl(toks.slice(Math.min(i, toks.length - 1)).join(' '));
+          return resolved.startsWith('blob:') || resolved.startsWith('data:');
+        })
+        .join('\n');
+      try {
+        mats = new MTLLoader(manager).parse(cleanedMtl, '');
+        report(72, '[' + tile.objName + '] [upload] Preloading MTL textures for WebGL');
+        await yieldForPaint();
+        const preloadRes = await preloadMtlMaterialsBatched({
+          mats,
+          resolveTexUrl,
+          urlLabelMap,
+          tab,
+          tile,
+          report,
+          isCancelled,
+        });
+        disposeMtlTextures = preloadRes && preloadRes.disposeTextures;
+      } catch (mtlErr) {
+        if (mtlErr && mtlErr.name === 'AbortError') throw mtlErr;
+        try { console.error('[CSDI-3D] MTL preload/assign failed for ' + tile.objName, mtlErr); } catch (e) {}
+        tab.issues.push(makeIssue('warning', 'MISSING_MTL', tile.objName, '.mtl 材質解析失敗', '讀取「' + mtlPaths[0] + '」失敗，模型將以預設灰白色顯示。', '請確認 .mtl 檔案格式正確。', mtlErr.message || String(mtlErr), tile.id));
+      }
+      checkCancel();
+      await yieldForPaint();
+    }
+
+    checkCancel();
+    const objSizeMb = (rawObjText.length / (1024 * 1024)).toFixed(1);
+    armWatchdog('building meshes & BufferAttributes (' + objSizeMb + ' MB)', 79);
+    report(79, '[' + tile.objName + '] [mesh] Building meshes & BufferAttributes (' + objSizeMb + ' MB)');
+    await yieldForPaint();
+    const objLoader = new OBJLoader(manager);
+    if (mats) objLoader.setMaterials(mats);
+    const model = objLoader.parse(cleanedObjText);
+    partialModel = model;
+    checkCancel();
+
+    let verts = 0, tris = 0;
+    const maxAniso = Math.min(4, renderer.capabilities.getMaxAnisotropy());
+    const meshList = [];
+    model.traverse(m => { if (m.isMesh) meshList.push(m); });
+    armWatchdog('assigning materials & bounds (' + meshList.length + ' meshes)', 80);
+    report(80, '[' + tile.objName + '] [mesh] Assigning materials & bounds (0/' + meshList.length + ')');
+    await yieldForPaint();
+    for (let mi = 0; mi < meshList.length; mi++) {
+      checkCancel();
+      const m = meshList[mi];
+      const pos = m.geometry.getAttribute('position');
+      if (pos) { verts += pos.count; tris += m.geometry.index ? Math.floor(m.geometry.index.count / 3) : Math.floor(pos.count / 3); }
+      if (!m.geometry.getAttribute('normal')) m.geometry.computeVertexNormals();
+      const ms = Array.isArray(m.material) ? m.material : [m.material];
+      for (const mat of ms) {
+        if (!mat) continue;
+        mat.side = THREE.DoubleSide;
+        if (mat.map) { mat.map.colorSpace = THREE.SRGBColorSpace; mat.map.anisotropy = maxAniso; mat.map.needsUpdate = true; if (mat.color) mat.color.setHex(0xffffff); }
+        if ('wireframe' in mat) mat.wireframe = tab.wireframe;
+      }
+      if ((mi + 1) % 32 === 0 && mi + 1 < meshList.length) {
+        const pctNow = 80 + Math.round(((mi + 1) / meshList.length) * 15);
+        armWatchdog('assigning materials & bounds (' + (mi + 1) + '/' + meshList.length + ')', pctNow);
+        report(pctNow, '[' + tile.objName + '] [mesh] Assigning materials & bounds (' + (mi + 1) + '/' + meshList.length + ')');
+        await yielder.maybeYield(16, 0);
+      }
+    }
+
+    checkCancel();
+    armWatchdog('finalizing WebGL materials (' + meshList.length + ' meshes)', 96);
+    report(96, '[' + tile.objName + '] [upload] Finalizing WebGL materials (' + meshList.length + ' meshes)');
+    await yieldForPaint();
+    checkCancel();
+    armWatchdog('finalizing tile hierarchy & HK1980 bounds', 98);
+    report(98, '[' + tile.objName + '] [merge] Finalizing tile hierarchy & HK1980 bounds');
+    await yieldForPaint();
+
+    const rawBox = new THREE.Box3().setFromObject(model);
+    if (!tab.sharedOrigin && !rawBox.isEmpty()) tab.sharedOrigin = rawBox.getCenter(new THREE.Vector3());
+    const holder = new THREE.Group();
+    if (tab.sharedOrigin) model.position.set(-tab.sharedOrigin.x, -tab.sharedOrigin.y, -tab.sharedOrigin.z);
+    holder.add(model);
+    tab.modelObject.add(holder);
+    partialModel = null;
+    alignTabModel(tab);
+
+    tab.loadedAssets.set(tile.id, { holder, blobUrls, verts, memBytes: verts * 32 + tris * 12 + texBytes, texCount: totalTex });
+    disposeMtlTextures = null;
+    recalcTabStats(tab);
+  } catch (err) {
+    if (partialModel) { disposeObject(partialModel); partialModel = null; }
+    if (disposeMtlTextures) { disposeMtlTextures(); disposeMtlTextures = null; }
+    blobUrls.forEach(u => { try { URL.revokeObjectURL(u); } catch (e) {} });
+    throw err;
+  } finally {
+    if (watchdog) watchdog.clear();
   }
-  report(78, '[' + tile.objName + '] [parse] Preprocessing & parsing OBJ geometry');
-  await yieldForPaint();
-  const objLoader = new OBJLoader(manager);
-  if (mats) objLoader.setMaterials(mats);
-  const model = objLoader.parse(cleanedObjText);
-
-  let verts = 0, tris = 0;
-  const maxAniso = Math.min(4, renderer.capabilities.getMaxAnisotropy());
-  const meshList = [];
-  model.traverse(m => { if (m.isMesh) meshList.push(m); });
-  for (let mi = 0; mi < meshList.length; mi++) {
-    const m = meshList[mi];
-    const pos = m.geometry.getAttribute('position');
-    if (pos) { verts += pos.count; tris += m.geometry.index ? Math.floor(m.geometry.index.count / 3) : Math.floor(pos.count / 3); }
-    if (!m.geometry.getAttribute('normal')) m.geometry.computeVertexNormals();
-    const ms = Array.isArray(m.material) ? m.material : [m.material];
-    for (const mat of ms) {
-      if (!mat) continue;
-      mat.side = THREE.DoubleSide;
-      if (mat.map) { mat.map.colorSpace = THREE.SRGBColorSpace; mat.map.anisotropy = maxAniso; mat.map.needsUpdate = true; if (mat.color) mat.color.setHex(0xffffff); }
-      if ('wireframe' in mat) mat.wireframe = tab.wireframe;
-    }
-    if ((mi + 1) % 32 === 0 && mi + 1 < meshList.length) {
-      report(80 + Math.round(((mi + 1) / meshList.length) * 15), '[' + tile.objName + '] [mesh] Meshes (' + (mi + 1) + '/' + meshList.length + ') · normals & bounds');
-      await yielder.maybeYield(16, 0);
-    }
-  }
-
-  report(96, '[' + tile.objName + '] [upload] Uploading GPU textures & configuring WebGL materials (' + meshList.length + ' meshes)');
-  await yieldForPaint();
-  report(98, '[' + tile.objName + '] [merge] Aligning HK1980 coordinates & centering scene');
-  await yieldForPaint();
-
-  const rawBox = new THREE.Box3().setFromObject(model);
-  if (!tab.sharedOrigin && !rawBox.isEmpty()) tab.sharedOrigin = rawBox.getCenter(new THREE.Vector3());
-  const holder = new THREE.Group();
-  if (tab.sharedOrigin) model.position.set(-tab.sharedOrigin.x, -tab.sharedOrigin.y, -tab.sharedOrigin.z);
-  holder.add(model);
-  tab.modelObject.add(holder);
-  alignTabModel(tab);
-
-  tab.loadedAssets.set(tile.id, { holder, blobUrls, verts, memBytes: verts * 32 + tris * 12 + texBytes, texCount: totalTex });
-  recalcTabStats(tab);
 }
 
 function makeZipSource(zip, entries) {

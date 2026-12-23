@@ -1120,3 +1120,115 @@ test('18. MTL batched texture preload caps concurrency <= 2, caps size <= 2048px
   assert.ok(standaloneHtml.includes('SAFE_MAX_TEXTURE_PX = 2048'));
 });
 
+test('19. Post-MTL handoff watchdog, rAF-stall fallback, cancel texture disposal at 74%+, and standalone parity', async () => {
+  const {
+    POST_MTL_STAGE_TIMEOUT_MS,
+    createStageWatchdog,
+    preloadMtlMaterialsBatched,
+  } = await import('./zipSceneLoader');
+  const THREE = await import('three');
+  const { MTLLoader } = await import('three/examples/jsm/loaders/MTLLoader.js');
+
+  assert.equal(POST_MTL_STAGE_TIMEOUT_MS, 15000);
+
+  // 1. Stage watchdog fires on stall and cleans up on clear()
+  const stalled: string[] = [];
+  const wd = createStageWatchdog('building mesh', 30, (s) => stalled.push(s));
+  await new Promise((r) => setTimeout(r, 55));
+  wd.clear();
+  assert.deepEqual(stalled, ['building mesh']);
+
+  const notStalled: string[] = [];
+  const wd2 = createStageWatchdog('preprocess', 60, (s) => notStalled.push(s));
+  wd2.stage('mesh');
+  wd2.clear();
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(notStalled.length, 0);
+
+  // 2. TimeSliceYielder resolves even if requestAnimationFrame never fires (throttled mobile WebView)
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  try {
+    globalThis.requestAnimationFrame = () => 123; // Never invokes callback
+    globalThis.cancelAnimationFrame = () => {};
+    const y = new TimeSliceYielder();
+    const t0 = Date.now();
+    await y.maybeYield(0, 0);
+    const dt = Date.now() - t0;
+    assert.ok(dt < 250, `Expected maybeYield fallback to resolve quickly when rAF hangs, took ${dt}ms`);
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+  }
+
+  // 3. AbortSignal firing right after preload (during assigning-materials stage) disposes ALL created textures
+  const mtlLines: string[] = [];
+  const registry = new TextureUrlRegistry();
+  const urlLabelMap = new Map<string, string>();
+  for (let i = 1; i <= 20; i++) {
+    mtlLines.push(`newmtl Mat_${i}`, 'Kd 0.8 0.8 0.8', `map_Kd tex_${i}.png`);
+    const u = `blob:cancel-test/tex_${i}.png`;
+    registry.register(`tex_${i}.png`, u);
+    urlLabelMap.set(u, `tex_${i}.png`);
+  }
+  const materials = new MTLLoader().parse(mtlLines.join('\n'), '');
+  const abortController = new AbortController();
+  let disposedCount = 0;
+  const steps: string[] = [];
+
+  await assert.rejects(
+    () =>
+      preloadMtlMaterialsBatched({
+        materials,
+        registry,
+        urlLabelMap,
+        tileId: 'tile-290',
+        tileName: 'Tile_+290_+092.obj',
+        getThrottle: () => getThrottleConfig('turbo', 1, false),
+        onProgress: (u) => {
+          steps.push(u.step);
+          if (u.step.includes('Assigning materials (0/20)')) {
+            abortController.abort();
+          }
+        },
+        tileIssues: [],
+        signal: abortController.signal,
+        loadTextureFn: async () => {
+          const tex = new THREE.Texture();
+          const origDispose = tex.dispose.bind(tex);
+          tex.dispose = () => {
+            disposedCount += 1;
+            origDispose();
+          };
+          return tex;
+        },
+      }),
+    (err: unknown) => (err as Error)?.name === 'AbortError',
+  );
+
+  assert.equal(disposedCount, 20, `Expected all 20 preloaded textures disposed on cancel at 74%+, got ${disposedCount}`);
+  assert.ok(steps.some((s) => s.includes('Assigning materials (0/20)')));
+
+  // 4. Static parity across main loader and standalone HTML
+  const fs = await import('fs');
+  const loaderSrc = fs.readFileSync('src/utils/zipSceneLoader.ts', 'utf-8');
+  const standaloneHtml = fs.readFileSync('public/csdi-3d-viewer.html', 'utf-8');
+  const fastSrc = fs.readFileSync('src/utils/fastPipeline.ts', 'utf-8');
+
+  assert.ok(fastSrc.includes('waitNextFrameOrTimeout'));
+  assert.ok(standaloneHtml.includes('function waitNextFrameOrTimeout('));
+  for (const token of [
+    'POST_MTL_STAGE_TIMEOUT_MS = 15000',
+    'createStageWatchdog',
+    'Assigning materials',
+    'Building meshes & BufferAttributes',
+    'Assigning materials & bounds',
+    'Finalizing tile hierarchy & HK1980 bounds',
+    'disposeMtlTextures',
+  ]) {
+    assert.ok(loaderSrc.includes(token), `zipSceneLoader.ts must include ${token}`);
+    assert.ok(standaloneHtml.includes(token), `public/csdi-3d-viewer.html must include ${token}`);
+  }
+});
+
+

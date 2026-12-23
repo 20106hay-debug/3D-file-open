@@ -232,6 +232,28 @@ export function countUniqueObjFolders(tiles: ReadonlyArray<TileGroup>): number {
   return folders.size;
 }
 
+function waitNextFrameOrTimeout(fallbackMs = 60): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (typeof requestAnimationFrame !== 'function') {
+      setTimeout(resolve, 0);
+      return;
+    }
+    let done = false;
+    let rafId = 0;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (typeof cancelAnimationFrame === 'function' && rafId) {
+        cancelAnimationFrame(rafId);
+      }
+      resolve();
+    };
+    const timer = setTimeout(finish, fallbackMs);
+    rafId = requestAnimationFrame(finish);
+  });
+}
+
 /**
  * Time-slice yield scheduler: in Turbo mode yields at most once every `budgetMs` (default 16ms)
  * instead of blocking/waiting after every single file or mesh.
@@ -252,11 +274,7 @@ export class TimeSliceYielder {
     if (pauseMs > 0) {
       await new Promise<void>((resolve) => {
         setTimeout(() => {
-          if (typeof requestAnimationFrame === 'function') {
-            requestAnimationFrame(() => resolve());
-          } else {
-            resolve();
-          }
+          waitNextFrameOrTimeout(60).then(resolve);
         }, pauseMs);
       });
       this.lastYieldMs = this.nowFn();
@@ -267,13 +285,7 @@ export class TimeSliceYielder {
       return false;
     }
 
-    await new Promise<void>((resolve) => {
-      if (typeof requestAnimationFrame === 'function') {
-        requestAnimationFrame(() => resolve());
-      } else {
-        setTimeout(resolve, 0);
-      }
-    });
+    await waitNextFrameOrTimeout(60);
     this.lastYieldMs = this.nowFn();
     return true;
   }
