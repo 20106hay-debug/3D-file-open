@@ -98,6 +98,120 @@ function yieldForPaint(): Promise<void> {
 export const MTL_TEXTURE_TIMEOUT_MS = 8000;
 export const POST_MTL_STAGE_TIMEOUT_MS = 15000;
 export const SAFE_MAX_TEXTURE_PX = 2048;
+export const HEAVY_TILE_TEXTURE_THRESHOLD = 100;
+
+/**
+ * Guarantee a real paint opportunity (rAF) with a strict setTimeout fallback so
+ * throttled mobile WebViews never hang waiting for a frame.
+ */
+function waitPaintSafe(fallbackMs = 60): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (typeof requestAnimationFrame !== 'function') {
+      setTimeout(resolve, 0);
+      return;
+    }
+    let done = false;
+    let rafId = 0;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (typeof cancelAnimationFrame === 'function' && rafId) {
+        cancelAnimationFrame(rafId);
+      }
+      setTimeout(resolve, 0);
+    };
+    const timer = setTimeout(finish, fallbackMs);
+    rafId = requestAnimationFrame(finish);
+  });
+}
+
+/**
+ * Batch size (strictly within 8-16) for incremental MTL material creation so
+ * main thread & Cancel taps stay responsive even for 100+ material tiles.
+ */
+export function resolveMaterialAssignBatchSize(
+  cfg: Pick<ThrottleConfig, 'mode'>,
+): number {
+  if (cfg.mode === 'power-save') return 8;
+  return 12;
+}
+
+export interface TextureFilterPolicy {
+  lightweight: boolean;
+  generateMipmaps: boolean;
+  minFilter: THREE.MinificationTextureFilter;
+  magFilter: THREE.MagnificationTextureFilter;
+  anisotropy: number;
+}
+
+/**
+ * Use lightweight texture filtering (no mipmap pyramid generation, anisotropy = 1)
+ * on power-save or heavy 100+ texture tiles to cut first-frame WebGL upload stalls.
+ */
+export function resolveLightweightTexturePolicy(opts: {
+  textureCount: number;
+  mode: ThrottleConfig['mode'];
+  maxAnisotropy: number;
+}): TextureFilterPolicy {
+  const safeAniso = Math.max(1, Number.isFinite(opts.maxAnisotropy) ? Math.floor(opts.maxAnisotropy) : 1);
+  if (opts.mode === 'power-save' || opts.textureCount >= HEAVY_TILE_TEXTURE_THRESHOLD) {
+    return {
+      lightweight: true,
+      generateMipmaps: false,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      anisotropy: 1,
+    };
+  }
+  if (opts.mode === 'balanced') {
+    return {
+      lightweight: false,
+      generateMipmaps: true,
+      minFilter: THREE.LinearMipmapLinearFilter,
+      magFilter: THREE.LinearFilter,
+      anisotropy: Math.min(2, safeAniso),
+    };
+  }
+  return {
+    lightweight: false,
+    generateMipmaps: true,
+    minFilter: THREE.LinearMipmapLinearFilter,
+    magFilter: THREE.LinearFilter,
+    anisotropy: Math.min(4, safeAniso),
+  };
+}
+
+/**
+ * Deterministic signature key for MTL material deduplication so materials with
+ * identical colors, scalar params, and resolved texture URLs share one THREE.Material.
+ */
+export function computeMaterialSignature(
+  props: Record<string, unknown> | undefined,
+  resolvedMapUrls: Record<string, string>,
+): string {
+  const parts: string[] = [];
+  if (props) {
+    const keys = Object.keys(props).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+    for (const k of keys) {
+      const lk = k.toLowerCase();
+      if (lk === 'name' || MTL_MAP_PROP_NAMES.has(lk)) continue;
+      const v = props[k];
+      if (Array.isArray(v)) {
+        parts.push(`${lk}=[${v.map((n) => (typeof n === 'number' ? n.toFixed(4) : String(n))).join(',')}]`);
+      } else if (typeof v === 'number') {
+        parts.push(`${lk}=${v.toFixed(4)}`);
+      } else if (v !== undefined && v !== null && v !== '') {
+        parts.push(`${lk}=${String(v).trim()}`);
+      }
+    }
+  }
+  const mapKeys = Object.keys(resolvedMapUrls).sort();
+  for (const mk of mapKeys) {
+    parts.push(`@${mk}=${resolvedMapUrls[mk]}`);
+  }
+  return parts.join('|');
+}
 
 export interface StageWatchdog {
   stage: (nextStage: string) => void;
@@ -372,6 +486,8 @@ export interface MtlPreloadOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
   maxTexturePx?: number;
+  maxAnisotropy?: number;
+  totalTextureCountHint?: number;
   loadTextureFn?: (
     url: string,
     maxSize: number,
@@ -385,15 +501,18 @@ export interface MtlPreloadOptions {
  * Batched streaming replacement for synchronous MTLLoader.MaterialCreator.preload().
  * - Limits concurrency to 1 (power-save) or 2 (balanced/turbo).
  * - Enforces <= 2048px downsample ceiling before building THREE.Texture.
+ * - Applies lightweight texture filtering (no mipmap generation / aniso 1) for 100+ textures or power-save.
+ * - Deduplicates identical materials via canonical signature to cut WebGL program/uniform switches.
+ * - Creates materials in batches of 8-12 with yields so Cancel stays responsive.
  * - Times out individual slow/hung textures (default 8s) and skips them cleanly.
- * - Yields one tick (setTimeout(0)) after every texture so UI/Cancel stay responsive.
- * - Reports fine-grained progress: `(i/total) · filename`.
  */
 export async function preloadMtlMaterialsBatched(opts: MtlPreloadOptions): Promise<{
   loadedCount: number;
   skippedCount: number;
   totalUnique: number;
   createdMaterialCount: number;
+  reusedMaterialCount: number;
+  lightweightTextures: boolean;
   disposeTextures: () => void;
 }> {
   const {
@@ -408,6 +527,8 @@ export async function preloadMtlMaterialsBatched(opts: MtlPreloadOptions): Promi
     signal,
     timeoutMs = MTL_TEXTURE_TIMEOUT_MS,
     maxTexturePx,
+    maxAnisotropy = 1,
+    totalTextureCountHint = 0,
     loadTextureFn = loadTextureWithTimeoutAndCap,
   } = opts;
 
@@ -557,8 +678,23 @@ export async function preloadMtlMaterialsBatched(opts: MtlPreloadOptions): Promi
   }
 
   let createdMaterialCount = 0;
+  let reusedMaterialCount = 0;
+  const texPolicy = resolveLightweightTexturePolicy({
+    textureCount: Math.max(totalUnique, totalTextureCountHint),
+    mode: getThrottle().mode,
+    maxAnisotropy,
+  });
+
   try {
     checkAborted();
+    // Apply lightweight/consistent filtering policy once per unique texture before material creation
+    loadedTextures.forEach((tex) => {
+      tex.generateMipmaps = texPolicy.generateMipmaps;
+      tex.minFilter = texPolicy.minFilter;
+      tex.magFilter = texPolicy.magFilter;
+      tex.anisotropy = texPolicy.anisotropy;
+    });
+
     // Strip failed/timed-out texture entries so MTLLoader falls back cleanly to solid colors
     for (const ref of refs) {
       if (failedUrls.has(ref.resolvedUrl) || !loadedTextures.has(ref.resolvedUrl)) {
@@ -586,24 +722,54 @@ export async function preloadMtlMaterialsBatched(opts: MtlPreloadOptions): Promi
       return fallbackTex;
     };
 
-    // Pre-build cached materials in chunks with explicit progress so OBJLoader hits cache immediately
+    // Build signature map of valid resolved textures per material for deduplication
+    const resolvedMapsByMat = new Map<string, Record<string, string>>();
+    for (const ref of refs) {
+      if (failedUrls.has(ref.resolvedUrl) || !loadedTextures.has(ref.resolvedUrl)) continue;
+      let bucket = resolvedMapsByMat.get(ref.matName);
+      if (!bucket) {
+        bucket = {};
+        resolvedMapsByMat.set(ref.matName, bucket);
+      }
+      bucket[ref.prop.toLowerCase()] = ref.resolvedUrl;
+    }
+
+    const sharedBySignature = new Map<string, THREE.Material>();
+    const matsCache = (materials as unknown as { materials: Record<string, THREE.Material> }).materials;
+
+    // Pre-build cached/deduplicated materials in chunks of 8-12 with explicit progress & yield
     const totalMats = matNames.length;
     if (totalMats > 0) {
       onProgress?.({
         percent: 77,
-        step: `[${tileName}] [upload] Assigning materials (0/${totalMats})`,
+        step: `[${tileName}] [upload] Assigning materials (0/${totalMats})${texPolicy.lightweight ? ' · light-tex' : ''}`,
       });
-      await yieldForPaint();
+      await waitPaintSafe(40);
     }
     for (let i = 0; i < totalMats; i++) {
       checkAborted();
       const matName = matNames[i];
-      materials.create(matName);
-      createdMaterialCount += 1;
-      if ((i + 1) % 16 === 0 || i + 1 === totalMats) {
+      const props = matInfo[matName] as Record<string, unknown> | undefined;
+      const mapUrls = resolvedMapsByMat.get(matName) || {};
+      const sig = computeMaterialSignature(props, mapUrls);
+      const existing = sharedBySignature.get(sig);
+      if (existing) {
+        matsCache[matName] = existing;
+        reusedMaterialCount += 1;
+      } else {
+        const created = materials.create(matName);
+        if (created) {
+          sharedBySignature.set(sig, created);
+          createdMaterialCount += 1;
+        }
+      }
+
+      const batchSize = resolveMaterialAssignBatchSize(getThrottle());
+      if ((i + 1) % batchSize === 0 || i + 1 === totalMats) {
+        const reusedTag = reusedMaterialCount > 0 ? ` · ${reusedMaterialCount} shared` : '';
         onProgress?.({
           percent: 77,
-          step: `[${tileName}] [upload] Assigning materials (${i + 1}/${totalMats}) · ${matName}`,
+          step: `[${tileName}] [upload] Assigning materials (${i + 1}/${totalMats}) · ${matName}${reusedTag}`,
         });
         await yieldForPaint();
       }
@@ -618,6 +784,8 @@ export async function preloadMtlMaterialsBatched(opts: MtlPreloadOptions): Promi
     skippedCount,
     totalUnique,
     createdMaterialCount,
+    reusedMaterialCount,
+    lightweightTextures: texPolicy.lightweight,
     disposeTextures,
   };
 }
@@ -1773,6 +1941,8 @@ export async function loadTileIntoBundle(
             onProgress,
             tileIssues,
             signal,
+            maxAnisotropy,
+            totalTextureCountHint: totalTex,
           });
           disposeMtlTextures = preloadRes.disposeTextures;
         } catch (mtlErr) {
@@ -1803,7 +1973,7 @@ export async function loadTileIntoBundle(
         percent: 78,
         step: `[${tile.objName}] [parse] Preprocessing OBJ text (${objSizeMb} MB)`,
       });
-      await yieldForPaint();
+      await waitPaintSafe(60);
       let cleanedObjText = '';
       try {
         cleanedObjText = preprocessObjText(rawObjText);
@@ -1818,7 +1988,7 @@ export async function loadTileIntoBundle(
         percent: 79,
         step: `[${tile.objName}] [mesh] Building meshes & BufferAttributes (${objSizeMb} MB)`,
       });
-      await yieldForPaint();
+      await waitPaintSafe(60);
       let rawTileObj: THREE.Group;
       try {
         const objLoader = new OBJLoader(manager);
@@ -1840,10 +2010,18 @@ export async function loadTileIntoBundle(
         }
       });
 
+      const texPolicy = resolveLightweightTexturePolicy({
+        textureCount: totalTex,
+        mode: getThrottle().mode,
+        maxAnisotropy,
+      });
+      const configuredTextures = new Set<THREE.Texture>();
+      const configuredMaterials = new Set<THREE.Material>();
+
       startWatchdog(`assigning materials & computing bounds (${meshes.length} meshes)`, 80);
       onProgress?.({
         percent: 80,
-        step: `[${tile.objName}] [mesh] Assigning materials & bounds (0/${meshes.length})`,
+        step: `[${tile.objName}] [mesh] Assigning materials & bounds (0/${meshes.length})${texPolicy.lightweight ? ' · light-tex' : ''}`,
       });
       await yieldForPaint();
 
@@ -1869,21 +2047,31 @@ export async function loadTileIntoBundle(
         }
         const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
         for (const mat of mats) {
-          if (!mat) continue;
+          if (!mat || configuredMaterials.has(mat)) continue;
+          configuredMaterials.add(mat);
           mat.side = THREE.DoubleSide;
           const stdMat = mat as THREE.MeshStandardMaterial & THREE.MeshPhongMaterial;
-          if (stdMat.map) {
+          if (stdMat.map && !configuredTextures.has(stdMat.map)) {
+            configuredTextures.add(stdMat.map);
             stdMat.map.colorSpace = THREE.SRGBColorSpace;
-            stdMat.map.anisotropy = Math.min(4, maxAnisotropy);
-            stdMat.map.needsUpdate = true;
+            stdMat.map.generateMipmaps = texPolicy.generateMipmaps;
+            stdMat.map.minFilter = texPolicy.minFilter;
+            stdMat.map.magFilter = texPolicy.magFilter;
+            stdMat.map.anisotropy = texPolicy.anisotropy;
             if (stdMat.color) {
               stdMat.color.setHex(0xffffff);
             }
+            // Only flag needsUpdate once per unique texture if not already uploaded
+            stdMat.map.needsUpdate = true;
+          } else if (stdMat.map && stdMat.color) {
+            stdMat.color.setHex(0xffffff);
           }
           if ('wireframe' in mat) {
             (mat as THREE.MeshStandardMaterial).wireframe = wireframe;
           }
-          mat.needsUpdate = true;
+          if (!texPolicy.lightweight) {
+            mat.needsUpdate = true;
+          }
         }
         const cfg = getThrottle();
         if ((i + 1) % cfg.meshChunkSize === 0 && i + 1 < meshes.length) {
@@ -1898,12 +2086,12 @@ export async function loadTileIntoBundle(
       }
 
       checkAborted();
-      startWatchdog(`finalizing WebGL materials (${meshes.length} meshes)`, 96);
+      startWatchdog(`finalizing / first frame render (${meshes.length} meshes)`, 96);
       onProgress?.({
         percent: 96,
-        step: `[${tile.objName}] [upload] Finalizing WebGL materials (${meshes.length} meshes)`,
+        step: `[${tile.objName}] [upload] Finalizing / First frame render (${meshes.length} meshes · ${configuredTextures.size} tex)`,
       });
-      await yieldForPaint();
+      await waitPaintSafe(60);
 
       checkAborted();
       startWatchdog(`finalizing tile hierarchy & HK1980 bounds`, 98);
@@ -2038,7 +2226,7 @@ async function loadInitialTiles(
 
   onProgress({
     percent: 99,
-    step: `[${targetCount}/${targetCount}] [merge] Finalizing scene hierarchy & global bounding box...`,
+    step: `[${targetCount}/${targetCount}] [merge] Finalizing / First frame render...`,
   });
   onProgress({
     percent: 100,

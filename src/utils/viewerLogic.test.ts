@@ -1231,4 +1231,105 @@ test('19. Post-MTL handoff watchdog, rAF-stall fallback, cancel texture disposal
   }
 });
 
+test('20. Material batching (8-12/yield), signature deduplication, lightweight 100+ texture mipmap policy, and First frame render parity', async () => {
+  const {
+    HEAVY_TILE_TEXTURE_THRESHOLD,
+    resolveMaterialAssignBatchSize,
+    resolveLightweightTexturePolicy,
+    computeMaterialSignature,
+    preloadMtlMaterialsBatched,
+  } = await import('./zipSceneLoader');
+  const THREE = await import('three');
+  const { MTLLoader } = await import('three/examples/jsm/loaders/MTLLoader.js');
+
+  assert.equal(HEAVY_TILE_TEXTURE_THRESHOLD, 100);
+
+  // 1. Batch size strictly within 8-16
+  assert.equal(resolveMaterialAssignBatchSize({ mode: 'power-save' }), 8);
+  assert.equal(resolveMaterialAssignBatchSize({ mode: 'balanced' }), 12);
+  assert.equal(resolveMaterialAssignBatchSize({ mode: 'turbo' }), 12);
+
+  // 2. Lightweight texture/mipmap policy for power-save OR 100+ textures
+  const heavyTurbo = resolveLightweightTexturePolicy({ textureCount: 113, mode: 'turbo', maxAnisotropy: 8 });
+  assert.equal(heavyTurbo.lightweight, true);
+  assert.equal(heavyTurbo.generateMipmaps, false);
+  assert.equal(heavyTurbo.minFilter, THREE.LinearFilter);
+  assert.equal(heavyTurbo.anisotropy, 1);
+
+  const powerSaveSmall = resolveLightweightTexturePolicy({ textureCount: 4, mode: 'power-save', maxAnisotropy: 8 });
+  assert.equal(powerSaveSmall.lightweight, true);
+  assert.equal(powerSaveSmall.generateMipmaps, false);
+  assert.equal(powerSaveSmall.anisotropy, 1);
+
+  const normalTurbo = resolveLightweightTexturePolicy({ textureCount: 6, mode: 'turbo', maxAnisotropy: 8 });
+  assert.equal(normalTurbo.lightweight, false);
+  assert.equal(normalTurbo.generateMipmaps, true);
+  assert.equal(normalTurbo.anisotropy, 4);
+
+  // 3. Canonical material signature matches identical params + textures
+  const sig1 = computeMaterialSignature({ kd: [0.8, 0.8, 0.8], ns: 30 }, { map_kd: 'blob:1/a.png' });
+  const sig2 = computeMaterialSignature({ ns: 30, kd: [0.8, 0.8, 0.8] }, { map_kd: 'blob:1/a.png' });
+  const sig3 = computeMaterialSignature({ kd: [0.8, 0.8, 0.8], ns: 30 }, { map_kd: 'blob:1/b.png' });
+  assert.equal(sig1, sig2);
+  assert.notEqual(sig1, sig3);
+
+  // 4. Deduplication reuses identical Material instances and applies lightweight flags once per texture
+  const mtlText = [
+    'newmtl Mat_0', 'Kd 0.8 0.8 0.8', 'map_Kd shared.png',
+    'newmtl Mat_1', 'Kd 0.8 0.8 0.8', 'map_Kd shared.png',
+    'newmtl Mat_2', 'Kd 0.8 0.8 0.8', 'map_Kd unique.png',
+  ].join('\n');
+  const materials = new MTLLoader().parse(mtlText, '');
+  const registry = new TextureUrlRegistry();
+  const urlLabelMap = new Map<string, string>();
+  registry.register('shared.png', 'blob:dedup/shared.png');
+  registry.register('unique.png', 'blob:dedup/unique.png');
+  urlLabelMap.set('blob:dedup/shared.png', 'shared.png');
+  urlLabelMap.set('blob:dedup/unique.png', 'unique.png');
+
+  const steps: string[] = [];
+  const res = await preloadMtlMaterialsBatched({
+    materials,
+    registry,
+    urlLabelMap,
+    tileId: 'tile-290',
+    tileName: 'Tile_+290_+092.obj',
+    getThrottle: () => getThrottleConfig('power-save', 1, false),
+    onProgress: (u) => steps.push(u.step),
+    tileIssues: [],
+    totalTextureCountHint: 113,
+    maxAnisotropy: 8,
+    loadTextureFn: async () => new THREE.Texture(),
+  });
+
+  assert.equal(res.createdMaterialCount, 2);
+  assert.equal(res.reusedMaterialCount, 1);
+  assert.equal(res.lightweightTextures, true);
+  assert.strictEqual(materials.materials.Mat_0, materials.materials.Mat_1);
+  assert.notStrictEqual(materials.materials.Mat_0, materials.materials.Mat_2);
+  const sharedMap = (materials.materials.Mat_0 as import('three').MeshPhongMaterial).map!;
+  assert.equal(sharedMap.generateMipmaps, false);
+  assert.equal(sharedMap.anisotropy, 1);
+  assert.ok(steps.some((s) => s.includes('1 shared')));
+  assert.ok(steps.some((s) => s.includes('light-tex')));
+
+  // 5. Static parity check across loader & standalone HTML
+  const fs = await import('fs');
+  const loaderSrc = fs.readFileSync('src/utils/zipSceneLoader.ts', 'utf-8');
+  const standaloneHtml = fs.readFileSync('public/csdi-3d-viewer.html', 'utf-8');
+  for (const token of [
+    'HEAVY_TILE_TEXTURE_THRESHOLD = 100',
+    'resolveMaterialAssignBatchSize',
+    'resolveLightweightTexturePolicy',
+    'computeMaterialSignature',
+    'Finalizing / First frame render',
+    'configuredTextures',
+    'configuredMaterials',
+  ]) {
+    assert.ok(loaderSrc.includes(token), `zipSceneLoader.ts must include ${token}`);
+    assert.ok(standaloneHtml.includes(token), `public/csdi-3d-viewer.html must include ${token}`);
+  }
+});
+
+
 

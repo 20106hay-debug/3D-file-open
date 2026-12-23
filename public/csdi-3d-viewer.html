@@ -1816,7 +1816,57 @@ function applyWireframe(root, enabled) {
 const MTL_TEXTURE_TIMEOUT_MS = 8000;
 const POST_MTL_STAGE_TIMEOUT_MS = 15000;
 const SAFE_MAX_TEXTURE_PX = 2048;
+const HEAVY_TILE_TEXTURE_THRESHOLD = 100;
 const MTL_MAP_PROPS = new Set(['map_ka', 'map_kd', 'map_ks', 'map_ke', 'map_ns', 'map_d', 'map_bump', 'bump', 'disp', 'decal', 'refl', 'norm']);
+
+function waitPaintSafe(fb) {
+  return new Promise((res) => {
+    if (typeof requestAnimationFrame !== 'function') { setTimeout(res, 0); return; }
+    let done = false, rafId = 0;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(t);
+      if (typeof cancelAnimationFrame === 'function' && rafId) cancelAnimationFrame(rafId);
+      setTimeout(res, 0);
+    };
+    const t = setTimeout(finish, fb || 60);
+    rafId = requestAnimationFrame(finish);
+  });
+}
+
+function resolveMaterialAssignBatchSize(cfg) {
+  return cfg && cfg.mode === 'power-save' ? 8 : 12;
+}
+
+function resolveLightweightTexturePolicy(texCount, mode, maxAniso) {
+  const safeAniso = Math.max(1, Math.floor(maxAniso || 1));
+  if (mode === 'power-save' || texCount >= HEAVY_TILE_TEXTURE_THRESHOLD) {
+    return { lightweight: true, generateMipmaps: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, anisotropy: 1 };
+  }
+  if (mode === 'balanced') {
+    return { lightweight: false, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, anisotropy: Math.min(2, safeAniso) };
+  }
+  return { lightweight: false, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, anisotropy: Math.min(4, safeAniso) };
+}
+
+function computeMaterialSignature(props, resolvedMapUrls) {
+  const parts = [];
+  if (props) {
+    const keys = Object.keys(props).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+    for (const k of keys) {
+      const lk = k.toLowerCase();
+      if (lk === 'name' || MTL_MAP_PROPS.has(lk)) continue;
+      const v = props[k];
+      if (Array.isArray(v)) parts.push(lk + '=[' + v.map(n => typeof n === 'number' ? n.toFixed(4) : String(n)).join(',') + ']');
+      else if (typeof v === 'number') parts.push(lk + '=' + v.toFixed(4));
+      else if (v !== undefined && v !== null && v !== '') parts.push(lk + '=' + String(v).trim());
+    }
+  }
+  const mapKeys = Object.keys(resolvedMapUrls).sort();
+  for (const mk of mapKeys) parts.push('@' + mk + '=' + resolvedMapUrls[mk]);
+  return parts.join('|');
+}
 
 function createStageWatchdog(initialStage, timeoutMs, onStall) {
   let currentStage = initialStage, startMs = Date.now(), cleared = false, timer = null;
@@ -2007,8 +2057,18 @@ async function preloadMtlMaterialsBatched(opts) {
       throw err;
     }
   }
+  const cfgNowMat = getThrottleConfig();
+  const maxAnisoHint = Math.min(4, renderer.capabilities.getMaxAnisotropy());
+  const texPolicy = resolveLightweightTexturePolicy(Math.max(totalUnique, opts.totalTexHint || 0), cfgNowMat.mode, maxAnisoHint);
+  let reusedCount = 0;
   try {
     checkCancel();
+    loadedTextures.forEach((tex) => {
+      tex.generateMipmaps = texPolicy.generateMipmaps;
+      tex.minFilter = texPolicy.minFilter;
+      tex.magFilter = texPolicy.magFilter;
+      tex.anisotropy = texPolicy.anisotropy;
+    });
     for (const ref of refs) {
       if (failedUrls.has(ref.resolvedUrl) || !loadedTextures.has(ref.resolvedUrl)) {
         const props = matInfo[ref.matName];
@@ -2025,16 +2085,35 @@ async function preloadMtlMaterialsBatched(opts) {
       if (!dummyTex) dummyTex = new THREE.Texture();
       return dummyTex;
     };
+    const resolvedMapsByMat = new Map();
+    for (const ref of refs) {
+      if (failedUrls.has(ref.resolvedUrl) || !loadedTextures.has(ref.resolvedUrl)) continue;
+      let bucket = resolvedMapsByMat.get(ref.matName);
+      if (!bucket) { bucket = {}; resolvedMapsByMat.set(ref.matName, bucket); }
+      bucket[ref.prop.toLowerCase()] = ref.resolvedUrl;
+    }
+    const sharedBySig = new Map();
     const totalMats = matNames.length;
     if (totalMats > 0) {
-      report(77, '[' + tile.objName + '] [upload] Assigning materials (0/' + totalMats + ')');
-      await yieldForPaint();
+      report(77, '[' + tile.objName + '] [upload] Assigning materials (0/' + totalMats + ')' + (texPolicy.lightweight ? ' · light-tex' : ''));
+      await waitPaintSafe(40);
     }
     for (let i = 0; i < totalMats; i++) {
       checkCancel();
-      mats.create(matNames[i]);
-      if ((i + 1) % 16 === 0 || i + 1 === totalMats) {
-        report(77, '[' + tile.objName + '] [upload] Assigning materials (' + (i + 1) + '/' + totalMats + ') · ' + matNames[i]);
+      const mn = matNames[i];
+      const sig = computeMaterialSignature(matInfo[mn], resolvedMapsByMat.get(mn) || {});
+      const existing = sharedBySig.get(sig);
+      if (existing) {
+        mats.materials[mn] = existing;
+        reusedCount += 1;
+      } else {
+        const created = mats.create(mn);
+        if (created) sharedBySig.set(sig, created);
+      }
+      const batchSize = resolveMaterialAssignBatchSize(getThrottleConfig());
+      if ((i + 1) % batchSize === 0 || i + 1 === totalMats) {
+        const reusedTag = reusedCount > 0 ? ' · ' + reusedCount + ' shared' : '';
+        report(77, '[' + tile.objName + '] [upload] Assigning materials (' + (i + 1) + '/' + totalMats + ') · ' + mn + reusedTag);
         await yieldForPaint();
       }
     }
@@ -2187,6 +2266,7 @@ async function loadSingleTileForTab(tab, tile, onSubProgress, isCancelled) {
           tile,
           report,
           isCancelled,
+          totalTexHint: totalTex,
         });
         disposeMtlTextures = preloadRes && preloadRes.disposeTextures;
       } catch (mtlErr) {
@@ -2202,7 +2282,7 @@ async function loadSingleTileForTab(tab, tile, onSubProgress, isCancelled) {
     const objSizeMb = (rawObjText.length / (1024 * 1024)).toFixed(1);
     armWatchdog('building meshes & BufferAttributes (' + objSizeMb + ' MB)', 79);
     report(79, '[' + tile.objName + '] [mesh] Building meshes & BufferAttributes (' + objSizeMb + ' MB)');
-    await yieldForPaint();
+    await waitPaintSafe(60);
     const objLoader = new OBJLoader(manager);
     if (mats) objLoader.setMaterials(mats);
     const model = objLoader.parse(cleanedObjText);
@@ -2211,10 +2291,13 @@ async function loadSingleTileForTab(tab, tile, onSubProgress, isCancelled) {
 
     let verts = 0, tris = 0;
     const maxAniso = Math.min(4, renderer.capabilities.getMaxAnisotropy());
+    const texPolicy = resolveLightweightTexturePolicy(totalTex, getThrottleConfig().mode, maxAniso);
+    const configuredTextures = new Set();
+    const configuredMaterials = new Set();
     const meshList = [];
     model.traverse(m => { if (m.isMesh) meshList.push(m); });
     armWatchdog('assigning materials & bounds (' + meshList.length + ' meshes)', 80);
-    report(80, '[' + tile.objName + '] [mesh] Assigning materials & bounds (0/' + meshList.length + ')');
+    report(80, '[' + tile.objName + '] [mesh] Assigning materials & bounds (0/' + meshList.length + ')' + (texPolicy.lightweight ? ' · light-tex' : ''));
     await yieldForPaint();
     for (let mi = 0; mi < meshList.length; mi++) {
       checkCancel();
@@ -2224,10 +2307,23 @@ async function loadSingleTileForTab(tab, tile, onSubProgress, isCancelled) {
       if (!m.geometry.getAttribute('normal')) m.geometry.computeVertexNormals();
       const ms = Array.isArray(m.material) ? m.material : [m.material];
       for (const mat of ms) {
-        if (!mat) continue;
+        if (!mat || configuredMaterials.has(mat)) continue;
+        configuredMaterials.add(mat);
         mat.side = THREE.DoubleSide;
-        if (mat.map) { mat.map.colorSpace = THREE.SRGBColorSpace; mat.map.anisotropy = maxAniso; mat.map.needsUpdate = true; if (mat.color) mat.color.setHex(0xffffff); }
+        if (mat.map && !configuredTextures.has(mat.map)) {
+          configuredTextures.add(mat.map);
+          mat.map.colorSpace = THREE.SRGBColorSpace;
+          mat.map.generateMipmaps = texPolicy.generateMipmaps;
+          mat.map.minFilter = texPolicy.minFilter;
+          mat.map.magFilter = texPolicy.magFilter;
+          mat.map.anisotropy = texPolicy.anisotropy;
+          mat.map.needsUpdate = true;
+          if (mat.color) mat.color.setHex(0xffffff);
+        } else if (mat.map && mat.color) {
+          mat.color.setHex(0xffffff);
+        }
         if ('wireframe' in mat) mat.wireframe = tab.wireframe;
+        if (!texPolicy.lightweight) mat.needsUpdate = true;
       }
       if ((mi + 1) % 32 === 0 && mi + 1 < meshList.length) {
         const pctNow = 80 + Math.round(((mi + 1) / meshList.length) * 15);
@@ -2238,9 +2334,9 @@ async function loadSingleTileForTab(tab, tile, onSubProgress, isCancelled) {
     }
 
     checkCancel();
-    armWatchdog('finalizing WebGL materials (' + meshList.length + ' meshes)', 96);
-    report(96, '[' + tile.objName + '] [upload] Finalizing WebGL materials (' + meshList.length + ' meshes)');
-    await yieldForPaint();
+    armWatchdog('finalizing / first frame render (' + meshList.length + ' meshes)', 96);
+    report(96, '[' + tile.objName + '] [upload] Finalizing / First frame render (' + meshList.length + ' meshes · ' + configuredTextures.size + ' tex)');
+    await waitPaintSafe(60);
     checkCancel();
     armWatchdog('finalizing tile hierarchy & HK1980 bounds', 98);
     report(98, '[' + tile.objName + '] [merge] Finalizing tile hierarchy & HK1980 bounds');
@@ -2426,7 +2522,7 @@ async function indexAndLoadSource(tab, source, skippedCount, initialLoadLimit) {
   }
 
   if (tab.loadGen !== runGen || tab.status !== 'loading') return;
-  setTabProgress(tab, 99, '[' + targetCount + '/' + targetCount + '] [merge] Finalizing scene hierarchy & global bounding box...');
+  setTabProgress(tab, 99, '[' + targetCount + '/' + targetCount + '] [merge] Finalizing / First frame render...');
   await yieldForPaint();
 
   if (tab.pendingRestoreCamera && Array.isArray(tab.pendingRestoreCamera.position) && Array.isArray(tab.pendingRestoreCamera.target)) {
