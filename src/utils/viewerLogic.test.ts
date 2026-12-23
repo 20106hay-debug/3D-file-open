@@ -53,10 +53,14 @@ import {
   buildFlatAssetMaps,
   countUniqueObjFolders,
   isLargeObjForQuickPreview,
-  preprocessObjText,
   scanObjQuickStats,
   scanObjQuickStatsFromStream,
 } from './fastPipeline';
+import {
+  extractMtllibFromBytes,
+  parseAsciiFloat,
+  parseObjFromUint8Array,
+} from './objStreamingParser';
 import {
   SESSION_SCHEMA_VERSION,
   SESSION_STORAGE_KEY,
@@ -187,7 +191,7 @@ test('standalone single-file HTML contains CDN loaders, throttling, and valid mo
   assert.ok(html.includes('three@0.170.0'));
   assert.ok(html.includes('OrbitControls.js'));
   assert.ok(html.includes('MTLLoader.js'));
-  assert.ok(html.includes('OBJLoader.js'));
+  assert.ok(html.includes('parseObjBlobInWorker'));
   assert.ok(html.includes('setURLModifier'));
   assert.ok(html.includes('navigator.deviceMemory'));
   assert.ok(html.includes('enqueueZipTask'));
@@ -522,17 +526,10 @@ test('fastPipeline provides O(1) flat asset maps, OBJ comment stripping, streami
     'f   1/1/1   2/1/1   3/1/1  # triangle',
     '',
   ].join('\n');
-  const cleaned = preprocessObjText(rawObj);
-  assert.ok(!cleaned.includes('#'));
-  assert.deepEqual(cleaned.split('\n'), [
-    'mtllib Tile_1.mtl',
-    'v 0.0 0.0 0.0',
-    'v 1.0 0.0 0.0',
-    'v 0.0 1.0 0.0',
-    'vn 0 0 1',
-    'vt 0.5 0.5',
-    'f 1/1/1 2/1/1 3/1/1',
-  ]);
+  const parsedStream = parseObjFromUint8Array(new TextEncoder().encode(rawObj), { chunkBytes: 64 });
+  assert.equal(parsedStream.mtllib, 'Tile_1.mtl');
+  assert.equal(parsedStream.totalVertices, 3);
+  assert.equal(parsedStream.totalTriangles, 1);
 
   // 3. Synchronous quick stats
   const syncStats = scanObjQuickStats(rawObj);
@@ -612,7 +609,7 @@ test('fastPipeline provides O(1) flat asset maps, OBJ comment stripping, streami
   assert.ok(html.includes('readViaStream'));
   assert.ok(html.includes('indexEntriesInWorker'));
   assert.ok(html.includes('new Worker(blobUrl)'));
-  assert.ok(html.includes('preprocessObjText'));
+  assert.ok(html.includes('OBJ_WORKER_CODE'));
   assert.ok(html.includes('scanObjQuickStats'));
   assert.ok(html.includes('scanObjQuickStatsFromStream'));
   assert.ok(html.includes('countUniqueObjFolders'));
@@ -751,7 +748,7 @@ test('sessionPersistence persists lightweight metadata only, enforces caps, hand
 
   // 6. PWA artifacts, subpath compatibility, safe SW HTML caching, ErrorBoundary & deploy workflow
   const swSrc = fs.readFileSync('public/sw.js', 'utf8');
-  assert.ok(swSrc.includes("CACHE_VERSION = 'csdi-3d-v5'"));
+  assert.ok(swSrc.includes("CACHE_VERSION = 'csdi-3d-v6'"));
   assert.ok(swSrc.includes('PRECACHE_URLS'));
   assert.ok(swSrc.includes('self.registration.scope'));
   assert.ok(swSrc.includes('isCacheableHtmlResponse'));
@@ -1222,7 +1219,8 @@ test('19. Post-MTL handoff watchdog, rAF-stall fallback, cancel texture disposal
     'POST_MTL_STAGE_TIMEOUT_MS = 15000',
     'createStageWatchdog',
     'Assigning materials',
-    'Building meshes & BufferAttributes',
+    'Streaming OBJ in Worker',
+    'Building BufferGeometries',
     'Assigning materials & bounds',
     'Finalizing tile hierarchy & HK1980 bounds',
     'disposeMtlTextures',
@@ -1332,7 +1330,7 @@ test('20. Material batching (8-12/yield), signature deduplication, lightweight 1
   }
 });
 
-test('21. Hard per-material anti-deadlock: try/catch + timeout Lambert fallback, guaranteed 75% handoff, exact fn tracing, and O(N) preprocessObjText', async () => {
+test('21. Hard per-material anti-deadlock: try/catch + timeout Lambert fallback, guaranteed 75% handoff, exact fn tracing, and O(N) chunked OBJ parse', async () => {
   const THREE = await import('three');
   const { MTLLoader } = await import('three/examples/jsm/loaders/MTLLoader.js');
   const {
@@ -1342,7 +1340,6 @@ test('21. Hard per-material anti-deadlock: try/catch + timeout Lambert fallback,
   } = await import('./zipSceneLoader');
   const { TextureUrlRegistry } = await import('./mtlPathResolver');
   const { getThrottleConfig } = await import('./deviceProfiler');
-  const { preprocessObjText } = await import('./fastPipeline');
 
   assert.equal(MATERIAL_ASSIGN_TIMEOUT_MS, 3000);
 
@@ -1396,21 +1393,21 @@ test('21. Hard per-material anti-deadlock: try/catch + timeout Lambert fallback,
   assert.ok(stages.includes('preloadMtlMaterialsBatched:handoff'));
   const lastUpdate = updates[updates.length - 1];
   assert.equal(lastUpdate.percent, 78);
-  assert.ok(lastUpdate.step.includes('handoff -> preprocessObjText'));
+  assert.ok(lastUpdate.step.includes('handoff -> parseObjWorker'));
   assert.ok(lastUpdate.step.includes('2 fallback'));
 
-  // 3. Linear O(N) preprocessObjText sanity check (10k lines without '#' completes quickly)
+  // 3. Linear O(N) byte-level chunked OBJ parser sanity check (10k vertices completes fast)
   const lines: string[] = [];
   for (let i = 0; i < 10000; i++) {
     lines.push(`v ${i} 1.25 3.5`);
   }
   lines.push('v 1 2 3 # trailing comment');
+  const encodedLarge = new TextEncoder().encode(lines.join('\n'));
   const t0 = Date.now();
-  const cleaned = preprocessObjText(lines.join('\n'));
+  const parsedLarge = parseObjFromUint8Array(encodedLarge, { chunkBytes: 64 * 1024 });
   const elapsedMs = Date.now() - t0;
-  assert.ok(elapsedMs < 1500, `preprocessObjText should be linear and fast, took ${elapsedMs}ms`);
-  assert.ok(cleaned.endsWith('v 1 2 3'));
-  assert.ok(!cleaned.includes('trailing comment'));
+  assert.ok(elapsedMs < 1500, `chunked OBJ parser should be linear and fast, took ${elapsedMs}ms`);
+  assert.equal(parsedLarge.vertexPoolCount, 10001);
 
   // 4. Static parity check across loader & standalone HTML
   const fs = await import('fs');
@@ -1628,3 +1625,76 @@ test('23. Fast header-only image dimension parser, single-pass decode, opaque PN
   assert.ok(standaloneHtml.includes('hasAlphaFast'));
   assert.ok(standaloneHtml.includes('calc(140px + env(safe-area-inset-bottom, 0px))'));
 });
+
+test('24. Chunked Uint8Array OBJ streaming parser, Web Worker + Transferables, zero legacy preprocessObjText, and SW v6', () => {
+  // 1. Byte-level ASCII float accuracy (HK1980 large coords, negatives, scientific notation)
+  const enc = new TextEncoder();
+  const samples = ['834210.4521', '-12.345', '+0.5', '1.25e-4', '3.5E+2', '0'];
+  for (const s of samples) {
+    const b = enc.encode(`  ${s}  `);
+    const parsed = parseAsciiFloat(b, 0, b.byteLength);
+    assert.ok(Math.abs(parsed.value - Number(s)) < 1e-6, `Mismatch for ${s}: got ${parsed.value}`);
+  }
+
+  // 2. mtllib header extraction directly from bytes
+  const headerBytes = enc.encode('# comment\r\n  mtllib  Tile_+290_+092.mtl  # inline\r\nv 0 0 0\n');
+  assert.equal(extractMtllibFromBytes(headerBytes), 'Tile_+290_+092.mtl');
+
+  // 3. Multi-material, CRLF, comments, quads, negative indices, missing normals, split across tiny 64B chunks
+  const complexObj = [
+    '# HK CSDI synthetic test',
+    'mtllib Tile_test.mtl',
+    'v 0 0 0',
+    'v 10 0 0',
+    'v 10 10 0',
+    'v 0 10 0',
+    'vt 0 0',
+    'vt 1 0',
+    'vt 1 1',
+    'vt 0 1',
+    'usemtl mat_wall',
+    'f 1/1 2/2 3/3 4/4 # quad -> 2 triangles',
+    'usemtl mat_roof',
+    'f -4/-4 -3/-3 -2/-2',
+  ].join('\r\n');
+  const progressEvents: number[] = [];
+  const res = parseObjFromUint8Array(enc.encode(complexObj), {
+    chunkBytes: 64,
+    progressIntervalMs: 0,
+    onProgress: (p) => progressEvents.push(p.bytesRead),
+  });
+  assert.equal(res.mtllib, 'Tile_test.mtl');
+  assert.equal(res.meshes.length, 2);
+  assert.equal(res.meshes[0].materialName, 'mat_wall');
+  assert.equal(res.meshes[0].triangleCount, 2);
+  assert.equal(res.meshes[0].vertexCount, 6);
+  assert.ok(res.meshes[0].normals && res.meshes[0].normals.length === 18); // auto-computed flat normals
+  assert.ok(res.meshes[0].uvs && res.meshes[0].uvs.length === 12);
+  assert.equal(res.meshes[1].materialName, 'mat_roof');
+  assert.equal(res.meshes[1].triangleCount, 1);
+  assert.equal(res.totalTriangles, 3);
+  assert.ok(progressEvents.length >= 2);
+  // Every transferable ArrayBuffer must be strictly unique
+  const uniqueBuffers = new Set(res.transferables);
+  assert.equal(uniqueBuffers.size, res.transferables.length);
+  assert.ok(res.transferables.length >= 6);
+
+  // 4. Verify legacy whole-string preprocessObjText & OBJLoader are completely removed
+  const fastSrc = fs.readFileSync('src/utils/fastPipeline.ts', 'utf-8');
+  const loaderSrc = fs.readFileSync('src/utils/zipSceneLoader.ts', 'utf-8');
+  const workerSrc = fs.readFileSync('src/workers/objParser.worker.ts', 'utf-8');
+  const standaloneHtml = fs.readFileSync('public/csdi-3d-viewer.html', 'utf-8');
+  const swSrc = fs.readFileSync('public/sw.js', 'utf-8');
+
+  assert.ok(!fastSrc.includes('export function preprocessObjText'));
+  assert.ok(!loaderSrc.includes('preprocessObjText('));
+  assert.ok(!loaderSrc.includes('OBJLoader'));
+  assert.ok(loaderSrc.includes('worker.terminate()'));
+  assert.ok(loaderSrc.includes('objParser.worker.ts'));
+  assert.ok(workerSrc.includes('ctx.postMessage(doneMsg, transferables)'));
+  assert.ok(!standaloneHtml.includes('function preprocessObjText'));
+  assert.ok(!standaloneHtml.includes('OBJLoader.js'));
+  assert.ok(standaloneHtml.includes('OBJ_WORKER_CODE'));
+  assert.ok(swSrc.includes("CACHE_VERSION = 'csdi-3d-v6'"));
+});
+

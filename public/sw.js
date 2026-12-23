@@ -7,7 +7,7 @@
  * - Supports SKIP_WAITING, FORCE_REFRESH, GET_CACHE_STATUS, and CLEAR_CACHES messages.
  */
 
-const CACHE_VERSION = 'csdi-3d-v5';
+const CACHE_VERSION = 'csdi-3d-v6';
 const SHELL_CACHE = `${CACHE_VERSION}-shell`;
 const RUNTIME_CACHE = `${CACHE_VERSION}-runtime`;
 

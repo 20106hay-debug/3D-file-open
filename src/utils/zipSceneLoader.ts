@@ -10,7 +10,6 @@ import {
   type FileEntry,
 } from '@zip.js/zip.js';
 import { MTLLoader } from 'three/examples/jsm/loaders/MTLLoader.js';
-import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { normalizeMtlTexturePaths, TextureUrlRegistry } from './mtlPathResolver';
 import { computeAlignmentPlan, estimateMemoryBytes, formatBytes, type TextureDimension } from './sceneMath';
 import {
@@ -46,12 +45,19 @@ import {
   buildFlatAssetMaps,
   countUniqueObjFolders,
   indexEntriesInWorker,
-  preprocessObjText,
   scanObjQuickStats,
   scanObjQuickStatsFromStream,
   type FlatAssetMaps,
   type ObjQuickStats,
 } from './fastPipeline';
+import {
+  OBJ_PARSE_CHUNK_BYTES,
+  extractMtllibFromBytes,
+  parseObjFromBlobInChunks,
+  type ObjParseProgress,
+  type ParsedObjBinaryResult,
+} from './objStreamingParser';
+import type { ObjParserWorkerMessage, ObjParserWorkerRequest } from '../workers/objParser.worker';
 import { getBaseName, normalizeZipPath } from './mtlPathResolver';
 
 export type AxisMode = 'z-up' | 'y-up';
@@ -1171,14 +1177,14 @@ export async function preloadMtlMaterialsBatched(opts: MtlPreloadOptions): Promi
       }
     }
 
-    // Guaranteed post-material handoff so UI always advances past 74% into preprocess/mesh build
+    // Guaranteed post-material handoff so UI always advances past 74% into Web Worker OBJ streaming parse
     checkAborted();
     onStage?.('preloadMtlMaterialsBatched:handoff', 78);
     const finalReusedTag = reusedMaterialCount > 0 ? ` · ${reusedMaterialCount} shared` : '';
     const finalFallbackTag = fallbackMaterialCount > 0 ? ` · ${fallbackMaterialCount} fallback` : '';
     onProgress?.({
       percent: 78,
-      step: `[${tileName}] [upload] Materials ready (${totalMats}/${totalMats}${finalReusedTag}${finalFallbackTag}) · handoff -> preprocessObjText`,
+      step: `[${tileName}] [upload] Materials ready (${totalMats}/${totalMats}${finalReusedTag}${finalFallbackTag}) · handoff -> parseObjWorker`,
     });
     await waitPaintSafe(40);
   } catch (err) {
@@ -1868,6 +1874,7 @@ export async function readLocalFileBytesWithFallback(
 
 type ExtendedArchiveSource = ArchiveDataSource & {
   getStream?: (path: string) => ReadableStream<Uint8Array> | null;
+  getRawFile?: (path: string) => File | null;
   clearCache?: () => void;
 };
 
@@ -1993,6 +2000,7 @@ function createFolderArchiveSource(
       const file = fileMap.get(path);
       return file && typeof file.stream === 'function' ? file.stream() : null;
     },
+    getRawFile: (path) => fileMap.get(path) || null,
     readText: async (path) => {
       const file = fileMap.get(path);
       if (!file) throw new Error(`File not found in folder: ${path}`);
@@ -2379,8 +2387,205 @@ export async function quickPreviewTileInBundle(
 }
 
 /**
+ * Parses an OBJ Blob/File inside a dedicated module Web Worker using 2MB Uint8Array chunks
+ * and returns Transferable Float32Array geometry buffers.
+ * Pressing Cancel immediately calls `worker.terminate()`.
+ */
+export async function parseObjBlobInWorker(
+  blob: Blob,
+  onProgress?: (progress: ObjParseProgress) => void,
+  signal?: AbortSignal,
+): Promise<Omit<ParsedObjBinaryResult, 'transferables'>> {
+  if (signal?.aborted) {
+    throw new DOMException('Loading cancelled', 'AbortError');
+  }
+
+  const canUseWorker = typeof Worker === 'function';
+  if (!canUseWorker) {
+    console.warn(
+      '[CSDI-3D] Web Worker unavailable in this environment; using chunked byte-level OBJ fallback (no whole-string preprocessing).',
+    );
+    const fallbackRes = await parseObjFromBlobInChunks(blob, {
+      chunkBytes: OBJ_PARSE_CHUNK_BYTES,
+      onProgress,
+      progressIntervalMs: 120,
+      signal,
+    });
+    const { transferables: _t, ...rest } = fallbackRes;
+    return rest;
+  }
+
+  return new Promise<Omit<ParsedObjBinaryResult, 'transferables'>>((resolve, reject) => {
+    let worker: Worker | null = null;
+    let settled = false;
+
+    const cleanup = () => {
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+      if (worker) {
+        worker.onmessage = null;
+        worker.onerror = null;
+        try {
+          worker.terminate();
+        } catch {
+          // Ignore terminate errors
+        }
+        worker = null;
+      }
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new DOMException('Loading cancelled', 'AbortError'));
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const fallbackWithoutWorker = (reason: string) => {
+      if (settled) return;
+      if (worker) {
+        worker.onmessage = null;
+        worker.onerror = null;
+        try {
+          worker.terminate();
+        } catch {
+          // Ignore
+        }
+        worker = null;
+      }
+      console.warn(
+        `[CSDI-3D] OBJ parser Web Worker failed (${reason}); falling back to chunked byte-level parser (no whole-string preprocessing).`,
+      );
+      parseObjFromBlobInChunks(blob, {
+        chunkBytes: OBJ_PARSE_CHUNK_BYTES,
+        onProgress,
+        progressIntervalMs: 120,
+        signal,
+      }).then(
+        (res) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          const { transferables: _t, ...rest } = res;
+          resolve(rest);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        },
+      );
+    };
+
+    try {
+      worker = new Worker(new URL('../workers/objParser.worker.ts', import.meta.url), {
+        type: 'module',
+      });
+    } catch (spawnErr) {
+      fallbackWithoutWorker(spawnErr instanceof Error ? spawnErr.message : String(spawnErr));
+      return;
+    }
+
+    worker.onmessage = (event: MessageEvent<ObjParserWorkerMessage>) => {
+      if (settled) return;
+      const msg = event.data;
+      if (!msg) return;
+      if (msg.type === 'progress') {
+        onProgress?.(msg);
+      } else if (msg.type === 'done') {
+        settled = true;
+        cleanup();
+        resolve(msg.result);
+      } else if (msg.type === 'error') {
+        settled = true;
+        cleanup();
+        reject(new Error(msg.message || 'OBJ Worker parse failed'));
+      }
+    };
+
+    worker.onerror = (err) => {
+      if (settled) return;
+      fallbackWithoutWorker(err?.message || 'worker error');
+    };
+
+    const req: ObjParserWorkerRequest = {
+      type: 'parse-blob',
+      blob,
+      chunkBytes: OBJ_PARSE_CHUNK_BYTES,
+    };
+    worker.postMessage(req);
+  });
+}
+
+function buildThreeGroupFromParsedObj(
+  parsed: Omit<ParsedObjBinaryResult, 'transferables'>,
+  materials: MTLLoader.MaterialCreator | null,
+  tileName: string,
+): THREE.Group {
+  const group = new THREE.Group();
+  group.name = tileName;
+
+  const matLookup = new Map<string, THREE.Material>();
+  if (materials && materials.materials) {
+    for (const [k, v] of Object.entries(materials.materials)) {
+      if (v) {
+        matLookup.set(k, v);
+        matLookup.set(k.toLowerCase(), v);
+      }
+    }
+  }
+  let sharedDefaultMat: THREE.MeshLambertMaterial | null = null;
+  const getDefaultMat = () => {
+    if (!sharedDefaultMat) {
+      sharedDefaultMat = new THREE.MeshLambertMaterial({
+        color: 0x94a3b8,
+        side: THREE.DoubleSide,
+      });
+      sharedDefaultMat.name = 'csdi_obj_default_lambert';
+    }
+    return sharedDefaultMat;
+  };
+
+  for (let i = 0; i < parsed.meshes.length; i++) {
+    const mData = parsed.meshes[i];
+    if (!mData.positions || mData.positions.length < 9) continue;
+
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.BufferAttribute(mData.positions, 3));
+    if (mData.normals && mData.normals.length === mData.positions.length) {
+      geom.setAttribute('normal', new THREE.BufferAttribute(mData.normals, 3));
+    }
+    if (mData.uvs && mData.uvs.length === mData.vertexCount * 2) {
+      geom.setAttribute('uv', new THREE.BufferAttribute(mData.uvs, 2));
+    }
+
+    let mat: THREE.Material | undefined;
+    if (mData.materialName) {
+      mat =
+        matLookup.get(mData.materialName) ??
+        matLookup.get(mData.materialName.toLowerCase());
+    }
+    if (!mat) {
+      mat = getDefaultMat();
+    }
+
+    const mesh = new THREE.Mesh(geom, mat);
+    mesh.name = mData.materialName || `${tileName}_mesh_${i}`;
+    group.add(mesh);
+  }
+
+  return group;
+}
+
+/**
  * Extracts and parses a single tile group (its .obj, companion .mtl, and companion textures)
- * lazily on demand using O(1) flat basename Maps and single-pass OBJ preprocessing.
+ * lazily on demand using O(1) flat basename Maps and chunked Web Worker OBJ parsing.
  */
 export async function loadTileIntoBundle(
   bundle: LoadedModelBundle,
@@ -2410,19 +2615,28 @@ export async function loadTileIntoBundle(
     const textureDims: TextureDimension[] = [];
     const yielder = new TimeSliceYielder();
 
-    // Lazily read ONLY this tile's OBJ text first so we can resolve custom mtllib references in O(1)
+    // Acquire OBJ as Blob/File (never convert a 60MB+ OBJ into a giant UTF-16 JS string!)
     checkAborted();
-    onProgress?.({ percent: 30, step: `[${tile.objName}] [read] Reading OBJ geometry` });
+    const extSource = bundle.source as ExtendedArchiveSource;
+    const rawFile = extSource.getRawFile ? extSource.getRawFile(tile.objPath) : null;
+    const objByteSizeHint = rawFile?.size ?? tile.objSizeBytes ?? 0;
+    const objSizeMbHint = (objByteSizeHint / (1024 * 1024)).toFixed(1);
+    onProgress?.({
+      percent: 30,
+      step: `[${tile.objName}] [read] Preparing OBJ stream (${objSizeMbHint} MB)`,
+    });
     if (!bundle.source.hasFile(tile.objPath)) {
       throw new Error(`OBJ file not found: ${tile.objPath}`);
     }
-    const rawObjText = await bundle.source.readText(tile.objPath);
+    const objBlob: Blob = rawFile ?? (await bundle.source.readBlob(tile.objPath, 'application/octet-stream'));
     checkAborted();
 
-    // Single-pass lightweight OBJ preprocessing (strip comments #, blank lines, redundant whitespace)
-    const objHead = rawObjText.slice(0, 2048);
-    const mtllibMatch = objHead.match(/^\s*mtllib\s+(.+)$/im);
-    const declaredMtl = mtllibMatch && mtllibMatch[1] ? mtllibMatch[1].trim() : tile.declaredMtlLib;
+    // Peek only the first 8KB header bytes for `mtllib` without decoding the whole OBJ
+    let declaredMtl = tile.declaredMtlLib;
+    if (!declaredMtl && tile.mtlPaths.length === 0) {
+      const headBytes = new Uint8Array(await objBlob.slice(0, 8192).arrayBuffer());
+      declaredMtl = extractMtllibFromBytes(headBytes) ?? undefined;
+    }
 
     // Resolve MTL path lazily via O(1) flat basename Map when not already grouped
     let mtlPaths = tile.mtlPaths.length > 0 ? tile.mtlPaths : bundle.grouped.unassignedMtlPaths;
@@ -2690,40 +2904,53 @@ export async function loadTileIntoBundle(
       }
 
       checkAborted();
-      const objSizeMb = (rawObjText.length / (1024 * 1024)).toFixed(1);
-      startWatchdog(`loadTileIntoBundle:preprocessObjText (${objSizeMb} MB)`, 78);
+      const objSizeMb = (objBlob.size / (1024 * 1024)).toFixed(1);
+      startWatchdog(`loadTileIntoBundle:parseObjInWorker (${objSizeMb} MB)`, 78);
       onProgress?.({
         percent: 78,
-        step: `[${tile.objName}] [parse] Preprocessing OBJ text (${objSizeMb} MB)`,
+        step: `[${tile.objName}] [parse] Streaming OBJ in Worker (0.0 / ${objSizeMb} MB)`,
       });
-      await waitPaintSafe(60);
-      let cleanedObjText = '';
-      try {
-        cleanedObjText = preprocessObjText(rawObjText);
-      } catch (prepErr) {
-        console.error(`[CSDI-3D] OBJ preprocess failed for ${tile.objName}:`, prepErr);
-        throw prepErr;
-      }
+      await waitPaintSafe(40);
 
-      checkAborted();
-      startWatchdog(`loadTileIntoBundle:OBJLoader.parse (${objSizeMb} MB)`, 79);
-      onProgress?.({
-        percent: 79,
-        step: `[${tile.objName}] [mesh] Building meshes & BufferAttributes (${objSizeMb} MB)`,
-      });
-      await waitPaintSafe(60);
-      let rawTileObj: THREE.Group;
+      let parsedObj: Omit<ParsedObjBinaryResult, 'transferables'>;
       try {
-        const objLoader = new OBJLoader(manager);
-        if (materials) {
-          objLoader.setMaterials(materials);
-        }
-        rawTileObj = objLoader.parse(cleanedObjText);
-        partialTileObj = rawTileObj;
+        parsedObj = await parseObjBlobInWorker(
+          objBlob,
+          (prog) => {
+            const readMb = (prog.bytesRead / (1024 * 1024)).toFixed(1);
+            const totalMb = (prog.totalBytes / (1024 * 1024)).toFixed(1);
+            const frac = prog.totalBytes > 0 ? Math.min(1, prog.bytesRead / prog.totalBytes) : 0;
+            if (prog.phase === 'finalizing') {
+              startWatchdog(`parseObjInWorker:finalizing (${objSizeMb} MB)`, 80);
+              onProgress?.({
+                percent: 80,
+                step: `[${tile.objName}] [parse] Transferring geometry (${prog.vertices.toLocaleString()} v · ${prog.faces.toLocaleString()} f)`,
+              });
+            } else {
+              startWatchdog(`parseObjInWorker:chunk (${readMb}/${totalMb} MB)`, 78);
+              onProgress?.({
+                percent: 78 + Math.round(frac * 2),
+                step: `[${tile.objName}] [parse] Streaming OBJ (${readMb} / ${totalMb} MB · ${prog.faces.toLocaleString()} f)`,
+              });
+            }
+          },
+          signal,
+        );
       } catch (parseErr) {
-        console.error(`[CSDI-3D] OBJLoader.parse failed for ${tile.objName}:`, parseErr);
+        if ((parseErr as Error)?.name === 'AbortError') throw parseErr;
+        console.error(`[CSDI-3D] Web Worker OBJ parse failed for ${tile.objName}:`, parseErr);
         throw parseErr;
       }
+      checkAborted();
+
+      startWatchdog(`loadTileIntoBundle:buildBufferGeometries (${parsedObj.meshes.length} groups)`, 80);
+      onProgress?.({
+        percent: 80,
+        step: `[${tile.objName}] [mesh] Building BufferGeometries (${parsedObj.meshes.length} groups · ${parsedObj.totalVertices.toLocaleString()} v)`,
+      });
+      await waitPaintSafe(20);
+      const rawTileObj = buildThreeGroupFromParsedObj(parsedObj, materials, tile.objName);
+      partialTileObj = rawTileObj;
       checkAborted();
 
       const meshes: THREE.Mesh[] = [];

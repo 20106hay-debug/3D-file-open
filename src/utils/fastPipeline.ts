@@ -61,56 +61,8 @@ export function buildFlatAssetMaps(entries: ReadonlyArray<ArchiveEntryMeta>): Fl
   return { pathMap, baseNameMap, stemMap };
 }
 
-/**
- * Single-pass OBJ preprocessor that strips comments (#), blank lines, and redundant
- * whitespace without running global multi-pass regexes across giant strings.
- */
-export function preprocessObjText(raw: string): string {
-  const len = raw.length;
-  if (len === 0) return '';
-  const out: string[] = [];
-  let pos = 0;
-
-  while (pos < len) {
-    let nl = raw.indexOf('\n', pos);
-    if (nl === -1) nl = len;
-
-    // Trim leading whitespace
-    let start = pos;
-    let end = nl;
-    while (start < end) {
-      const c = raw.charCodeAt(start);
-      if (c === 32 || c === 9 || c === 13) start++;
-      else break;
-    }
-
-    // Skip blank lines and comment lines (#)
-    if (start < end && raw.charCodeAt(start) !== 35 /* # */) {
-      // Slice the current line first so searching '#' is strictly O(N) across huge OBJ files
-      let line = raw.slice(start, end);
-      const hashIdx = line.indexOf('#');
-      if (hashIdx !== -1) {
-        line = line.slice(0, hashIdx);
-      }
-      // Trim trailing whitespace
-      let lineEnd = line.length;
-      while (lineEnd > 0) {
-        const c = line.charCodeAt(lineEnd - 1);
-        if (c === 32 || c === 9 || c === 13) lineEnd--;
-        else break;
-      }
-      if (lineEnd > 0) {
-        if (lineEnd < line.length) line = line.slice(0, lineEnd);
-        // Collapse repeated horizontal spaces/tabs in one small slice
-        out.push(line.indexOf('  ') !== -1 || line.indexOf('\t') !== -1 ? line.replace(/[ \t]+/g, ' ') : line);
-      }
-    }
-
-    pos = nl + 1;
-  }
-
-  return out.join('\n');
-}
+// Whole-string preprocessObjText was removed in favor of streaming chunked byte-level
+// parsing in src/utils/objStreamingParser.ts (executed inside src/workers/objParser.worker.ts).
 
 export interface ObjQuickStats {
   vertexCount: number;
