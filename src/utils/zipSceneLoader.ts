@@ -61,6 +61,40 @@ export interface LoadProgressUpdate {
   step: string;
 }
 
+export interface MonotonicProgressReporter {
+  report: (update: LoadProgressUpdate) => void;
+  reset: () => void;
+  getHighest: () => number;
+}
+
+/**
+ * Ensures reported loading progress is monotonically non-decreasing within a session
+ * (clamped to [0, 100]) until explicitly reset via Cancel/Reset or a new session.
+ */
+export function createMonotonicProgressReporter(
+  onProgress: (update: LoadProgressUpdate) => void,
+): MonotonicProgressReporter {
+  let highest = 0;
+  return {
+    report(update: LoadProgressUpdate) {
+      const raw = Number.isFinite(update.percent) ? Math.round(update.percent) : highest;
+      const clamped = Math.max(0, Math.min(100, raw));
+      highest = Math.max(highest, clamped);
+      onProgress({ percent: highest, step: update.step });
+    },
+    reset() {
+      highest = 0;
+    },
+    getHighest() {
+      return highest;
+    },
+  };
+}
+
+function yieldForPaint(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 export interface LoadedTileAsset {
   tileId: string;
   object: THREE.Object3D;
@@ -1012,7 +1046,7 @@ export async function loadTileIntoBundle(
 
     // Lazily read ONLY this tile's OBJ text first so we can resolve custom mtllib references in O(1)
     checkAborted();
-    onProgress?.({ percent: 30, step: `${tile.objName}: reading geometry` });
+    onProgress?.({ percent: 30, step: `[${tile.objName}] [read] Reading OBJ geometry` });
     if (!bundle.source.hasFile(tile.objPath)) {
       throw new Error(`OBJ file not found: ${tile.objPath}`);
     }
@@ -1044,7 +1078,7 @@ export async function loadTileIntoBundle(
         : bundle.grouped.unassignedTexturePaths,
     );
     if (mtlPaths.length > 0 && bundle.source.hasFile(mtlPaths[0])) {
-      onProgress?.({ percent: 38, step: `${tile.objName}: reading MTL` });
+      onProgress?.({ percent: 38, step: `[${tile.objName}] [read] Reading MTL definitions` });
       try {
         rawMtlText = await bundle.source.readText(mtlPaths[0]);
         const refs = extractReferencedTexturesFromMtl(rawMtlText);
@@ -1074,6 +1108,11 @@ export async function loadTileIntoBundle(
         const batchEnd = Math.min(totalTex, processed + cfg.textureBatchSize);
         for (let i = processed; i < batchEnd; i++) {
           const texPath = texPaths[i];
+          const texName = getBaseName(texPath);
+          onProgress?.({
+            percent: 42 + Math.round((i / totalTex) * 26),
+            step: `[${tile.objName}] [decode] Texture (${i + 1}/${totalTex}) · ${texName}`,
+          });
           if (!bundle.source.hasFile(texPath)) {
             tileIssues.push(
               createDiagnosticIssue({
@@ -1122,7 +1161,7 @@ export async function loadTileIntoBundle(
         processed = batchEnd;
         onProgress?.({
           percent: 42 + Math.round((processed / totalTex) * 26),
-          step: `${tile.objName}: textures (${processed}/${totalTex})`,
+          step: `[${tile.objName}] [decode] Textures decoded (${processed}/${totalTex})`,
         });
         await yielder.maybeYield(cfg.yieldBudgetMs, cfg.texturePauseMs);
       }
@@ -1134,7 +1173,7 @@ export async function loadTileIntoBundle(
 
     let materials: MTLLoader.MaterialCreator | null = null;
     if (rawMtlText !== null) {
-      onProgress?.({ percent: 72, step: `${tile.objName}: parsing MTL` });
+      onProgress?.({ percent: 72, step: `[${tile.objName}] [parse] Parsing MTL materials` });
       try {
         const cleanedMtl = normalizeMtlTexturePaths(rawMtlText)
           .split(/\r?\n/)
@@ -1160,6 +1199,8 @@ export async function loadTileIntoBundle(
           .join('\n');
         const mtlLoader = new MTLLoader(manager);
         materials = mtlLoader.parse(cleanedMtl, '');
+        onProgress?.({ percent: 75, step: `[${tile.objName}] [upload] Preloading MTL textures for WebGL` });
+        await yieldForPaint();
         materials.preload();
       } catch (mtlErr) {
         const detail = mtlErr instanceof Error ? mtlErr.message : String(mtlErr);
@@ -1181,7 +1222,8 @@ export async function loadTileIntoBundle(
     }
 
     checkAborted();
-    onProgress?.({ percent: 78, step: `${tile.objName}: preprocessing & parsing OBJ` });
+    onProgress?.({ percent: 78, step: `[${tile.objName}] [parse] Preprocessing & parsing OBJ geometry` });
+    await yieldForPaint();
     const cleanedObjText = preprocessObjText(rawObjText);
     const objLoader = new OBJLoader(manager);
     if (materials) {
@@ -1239,11 +1281,23 @@ export async function loadTileIntoBundle(
       if ((i + 1) % cfg.meshChunkSize === 0 && i + 1 < meshes.length) {
         onProgress?.({
           percent: 80 + Math.round(((i + 1) / meshes.length) * 15),
-          step: `${tile.objName}: meshes (${i + 1}/${meshes.length})`,
+          step: `[${tile.objName}] [mesh] Meshes (${i + 1}/${meshes.length}) · normals & bounds`,
         });
         await yielder.maybeYield(cfg.yieldBudgetMs, cfg.meshPauseMs);
       }
     }
+
+    onProgress?.({
+      percent: 96,
+      step: `[${tile.objName}] [upload] Uploading GPU textures & configuring WebGL materials (${meshes.length} meshes)`,
+    });
+    await yieldForPaint();
+
+    onProgress?.({
+      percent: 98,
+      step: `[${tile.objName}] [merge] Aligning HK1980 coordinates & centering scene`,
+    });
+    await yieldForPaint();
 
     // Wrap tile inside a holder offset by the archive's shared origin to avoid FP32 jitter
     rawTileObj.updateMatrixWorld(true);
@@ -1314,6 +1368,7 @@ async function loadInitialTiles(
 
   for (let i = 0; i < tiles.length && loadedCount < targetCount; i++) {
     const t = tiles[i];
+    const tileTag = `[${loadedCount + 1}/${targetCount}]`;
     try {
       await loadTileIntoBundle(
         bundle,
@@ -1326,7 +1381,7 @@ async function loadInitialTiles(
           const base = 30 + (loadedCount / targetCount) * 65;
           const span = 65 / targetCount;
           const pct = Math.round(base + ((sub.percent - 30) / 70) * span);
-          onProgress({ percent: Math.max(30, Math.min(98, pct)), step: sub.step });
+          onProgress({ percent: Math.max(30, Math.min(98, pct)), step: `${tileTag} ${sub.step}` });
         },
         signal,
       );
@@ -1352,7 +1407,14 @@ async function loadInitialTiles(
     }
   }
 
-  onProgress({ percent: 100, step: 'Ready' });
+  onProgress({
+    percent: 99,
+    step: `[${targetCount}/${targetCount}] [merge] Finalizing scene hierarchy & global bounding box...`,
+  });
+  onProgress({
+    percent: 100,
+    step: `[${targetCount}/${targetCount}] [ready] Ready (${loadedCount} tile${loadedCount > 1 ? 's' : ''} loaded)`,
+  });
   return bundle;
 }
 
@@ -1369,7 +1431,8 @@ export async function loadCsdiZipArchive(
   signal?: AbortSignal,
   initialLoadLimit?: number,
 ): Promise<LoadedModelBundle> {
-  const bundle = await indexCsdiZipArchive(file, onProgress, signal);
+  const monotonic = createMonotonicProgressReporter(onProgress);
+  const bundle = await indexCsdiZipArchive(file, monotonic.report, signal);
   // Multi-subfolder or large (>=512MB / ZIP64) archives: ONLY decompress the first/selected tile payload upfront
   // and keep all other entries as lightweight Central Directory metadata until clicked.
   const uniqueFolders = countUniqueObjFolders(bundle.grouped.tiles);
@@ -1384,7 +1447,7 @@ export async function loadCsdiZipArchive(
     getThrottle,
     axisMode,
     maxAnisotropy,
-    onProgress,
+    monotonic.report,
     signal,
     resolvedLimit,
   );
@@ -1404,13 +1467,14 @@ export async function loadCsdiFolderArchive(
   initialLoadLimit = 1,
   folderLabel?: string,
 ): Promise<LoadedModelBundle> {
-  const bundle = await indexCsdiFolderArchive(files, onProgress, signal, folderLabel);
+  const monotonic = createMonotonicProgressReporter(onProgress);
+  const bundle = await indexCsdiFolderArchive(files, monotonic.report, signal, folderLabel);
   return loadInitialTiles(
     bundle,
     getThrottle,
     axisMode,
     maxAnisotropy,
-    onProgress,
+    monotonic.report,
     signal,
     initialLoadLimit,
   );
@@ -1429,7 +1493,8 @@ export async function loadCsdiZipFromUrl(
   onProgress: (update: LoadProgressUpdate) => void,
   signal?: AbortSignal,
 ): Promise<{ bundle: LoadedModelBundle; archiveName: string }> {
-  onProgress({ percent: 4, step: 'Downloading shared archive...' });
+  const monotonic = createMonotonicProgressReporter(onProgress);
+  monotonic.report({ percent: 4, step: 'Downloading shared archive...' });
   const res = await fetch(url, { signal });
   if (!res.ok) {
     throw new ZipStageError(
@@ -1444,7 +1509,7 @@ export async function loadCsdiZipFromUrl(
     titleHint ||
     decodeURIComponent((url.split('?')[0].split('/').pop() || 'shared-map.zip').trim()) ||
     'shared-map.zip';
-  const bundle = await indexCsdiZipWithBlobReader(blob, inferredName, onProgress, signal, 'url');
-  await loadInitialTiles(bundle, getThrottle, axisMode, maxAnisotropy, onProgress, signal, 1);
+  const bundle = await indexCsdiZipWithBlobReader(blob, inferredName, monotonic.report, signal, 'url');
+  await loadInitialTiles(bundle, getThrottle, axisMode, maxAnisotropy, monotonic.report, signal, 1);
   return { bundle, archiveName: inferredName };
 }

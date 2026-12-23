@@ -945,4 +945,43 @@ test('16. Empty guide card collapse/expand, bottom dock z-35, and picker respons
   assert.ok(!standaloneHtml.includes('.sr-only-input {\n      position: fixed; top: 0; left: 0; width: 1px; height: 1px;\n      opacity: 0.001; pointer-events: none;'), 'Standalone HTML must not have pointer-events: none on sr-only-input');
 });
 
+test('17. Monotonic progress reporter clamps regressions, resets cleanly, and sub-steps are synced', async () => {
+  const { createMonotonicProgressReporter } = await import('./zipSceneLoader');
+  const seen: { percent: number; step: string }[] = [];
+  const reporter = createMonotonicProgressReporter((u) => seen.push(u));
 
+  reporter.report({ percent: 12, step: '[read] Reading' });
+  reporter.report({ percent: 8, step: '[read] Retry fallback' });
+  reporter.report({ percent: 68, step: '[decode] Textures decoded (113/113)' });
+  reporter.report({ percent: 45, step: '[decode] Late callback' });
+  reporter.report({ percent: 96, step: '[upload] Uploading GPU textures' });
+  reporter.report({ percent: 120, step: '[merge] Overflow clamp' });
+
+  assert.deepEqual(
+    seen.map((s) => s.percent),
+    [12, 12, 68, 68, 96, 100],
+  );
+  assert.equal(seen[1].step, '[read] Retry fallback');
+  assert.equal(reporter.getHighest(), 100);
+
+  // Explicit reset (Cancel/Reset) allows next session to restart from low percent
+  reporter.reset();
+  assert.equal(reporter.getHighest(), 0);
+  reporter.report({ percent: 4, step: '[read] New session' });
+  assert.equal(seen[seen.length - 1].percent, 4);
+
+  const fs = await import('fs');
+  const loaderSrc = fs.readFileSync('src/utils/zipSceneLoader.ts', 'utf-8');
+  const standaloneHtml = fs.readFileSync('public/csdi-3d-viewer.html', 'utf-8');
+  const drawerSrc = fs.readFileSync('src/components/TileDrawer.tsx', 'utf-8');
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf-8');
+
+  for (const tag of ['[read]', '[decode]', '[parse]', '[mesh]', '[upload]', '[merge]', '[ready]']) {
+    assert.ok(loaderSrc.includes(tag), `zipSceneLoader.ts must emit ${tag}`);
+    assert.ok(standaloneHtml.includes(tag), `public/csdi-3d-viewer.html must emit ${tag}`);
+  }
+  assert.ok(standaloneHtml.includes('id="progress-cancel-btn"'), 'Standalone HTML must have Cancel button');
+  assert.ok(standaloneHtml.includes('function setTabProgress('), 'Standalone HTML must have monotonic setTabProgress');
+  assert.ok(drawerSrc.includes('data-testid="drawer-load-progress"'), 'TileDrawer must show batch/tile load progress banner');
+  assert.ok(appSrc.includes('resetProgress: true'), 'App.tsx must pass explicit resetProgress on Cancel/new load');
+});

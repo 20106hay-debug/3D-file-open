@@ -56,6 +56,8 @@ interface TileDrawerProps {
   onUnloadTile: (tile: TileGroup) => void;
   onLoadAll: () => void;
   onUnloadAll: () => void;
+  loadProgress?: { percent: number; step: string } | null;
+  onCancelLoad?: () => void;
 }
 
 const SORT_OPTIONS: { value: TileSortMode; label: string }[] = [
@@ -98,6 +100,8 @@ export function TileDrawer({
   onUnloadTile,
   onLoadAll,
   onUnloadAll,
+  loadProgress,
+  onCancelLoad,
 }: TileDrawerProps) {
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>('all');
@@ -323,6 +327,40 @@ export function TileDrawer({
                 全部卸載
               </button>
             </div>
+
+            {loadProgress && (
+              <div
+                data-testid="drawer-load-progress"
+                role="status"
+                aria-live="polite"
+                className="rounded-lg border border-sky-500/35 bg-sky-950/35 px-2.5 py-2 space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2 text-[11px] font-mono-tabular">
+                  <span className="text-sky-200 truncate" title={loadProgress.step}>
+                    {loadProgress.step || 'Loading...'}
+                  </span>
+                  <span className="text-sky-300 font-semibold shrink-0">{loadProgress.percent}%</span>
+                </div>
+                <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                  <div
+                    className="h-full bg-sky-400 transition-all duration-150"
+                    style={{ width: `${loadProgress.percent}%` }}
+                  />
+                </div>
+                {onCancelLoad && (
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={onCancelLoad}
+                      data-testid="drawer-cancel-load-btn"
+                      className="text-[11px] text-slate-300 hover:text-white underline cursor-pointer"
+                    >
+                      取消載入
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Scrollable Sorted Tile List */}

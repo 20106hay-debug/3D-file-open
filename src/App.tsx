@@ -74,6 +74,7 @@ import {
   ZIP64_BOUNDARY_BYTES,
   ZipConcurrencyQueue,
   applyAxisOrientationAndCenter,
+  createMonotonicProgressReporter,
   disposeLoadedTile,
   disposeModelBundle,
   getTileWorldBounds,
@@ -84,6 +85,7 @@ import {
   quickPreviewTileInBundle,
   type AxisMode,
   type LoadedModelBundle,
+  type MonotonicProgressReporter,
 } from './utils/zipSceneLoader';
 
 const ZIP_INPUT_ID = 'csdi-zip-file-input';
@@ -358,6 +360,10 @@ export default function App() {
     detail?: string;
   } | null>(null);
 
+  const [tileLoadProgressByTab, setTileLoadProgressByTab] = useState<
+    Record<string, { percent: number; step: string } | null>
+  >({});
+
   const tabSeqRef = useRef<number>(initialSession?.tabSeq ?? 2);
   const runtimeMapRef = useRef<Map<string, TabRuntime>>(new Map());
   const viewportRef = useRef<ViewportHandle | null>(null);
@@ -367,6 +373,8 @@ export default function App() {
   const startupLaunchConsumedRef = useRef<boolean>(false);
   const saveTimerRef = useRef<number | null>(null);
   const pendingRestoreCameraRef = useRef<Map<string, CameraSnapshot>>(new Map());
+  const tileBatchAbortRef = useRef<Map<string, AbortController>>(new Map());
+  const tileProgressReporterRef = useRef<Map<string, MonotonicProgressReporter>>(new Map());
 
   const effectiveMode = useMemo(
     () => resolveEffectiveLoadingMode(modeSetting, deviceProfile.tier, fps),
@@ -587,9 +595,43 @@ export default function App() {
     [getOrCreateRuntime, schedulePersist],
   );
 
-  const updateTab = useCallback((tabId: string, patch: Partial<MapTab>) => {
-    setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, ...patch } : t)));
-  }, []);
+  const updateTab = useCallback(
+    (tabId: string, patch: Partial<MapTab> & { resetProgress?: boolean }) => {
+      const { resetProgress, ...restPatch } = patch;
+      setTabs((prev) =>
+        prev.map((t) => {
+          if (t.id !== tabId) return t;
+
+          let resolvedProgress = restPatch.progress;
+          if (resolvedProgress !== undefined) {
+            const isExplicitReset =
+              resetProgress === true ||
+              resolvedProgress === 0 ||
+              restPatch.status === 'empty' ||
+              restPatch.status === 'error' ||
+              restPatch.status === 'restored';
+
+            const clamped = Math.max(0, Math.min(100, Math.round(resolvedProgress)));
+            if (isExplicitReset) {
+              resolvedProgress = clamped;
+            } else if (t.status === 'loading' || t.status === 'queued') {
+              // Monotonically non-decreasing: only show highest progress achieved in current loading session
+              resolvedProgress = Math.max(t.progress, clamped);
+            } else {
+              resolvedProgress = clamped;
+            }
+          }
+
+          return {
+            ...t,
+            ...restPatch,
+            ...(resolvedProgress !== undefined ? { progress: resolvedProgress } : {}),
+          };
+        }),
+      );
+    },
+    [],
+  );
 
   const handleSelectTab = useCallback(
     (nextTabId: string) => {
@@ -797,6 +839,7 @@ export default function App() {
         isZip64: isLargeZip64,
         status: isQueued ? 'queued' : 'loading',
         progress: 2,
+        resetProgress: true,
         step: isQueued ? 'Queued behind active extraction...' : `Scanning Central Directory (${formatBytes(file.size)}${isLargeZip64 ? ' · ZIP64' : ''})...`,
         errorMessage: null,
         fatalIssue: null,
@@ -898,6 +941,7 @@ export default function App() {
         sourceMeta,
         status: isQueued ? 'queued' : 'loading',
         progress: 2,
+        resetProgress: true,
         step: isQueued ? 'Queued behind active scan...' : 'Scanning folder...',
         errorMessage: null,
         fatalIssue: null,
@@ -991,6 +1035,7 @@ export default function App() {
         sourceKind: 'url',
         status: isQueued ? 'queued' : 'loading',
         progress: 2,
+        resetProgress: true,
         step: isQueued ? 'Queued shared link...' : 'Opening shared link...',
         errorMessage: null,
         fatalIssue: null,
@@ -1134,6 +1179,7 @@ export default function App() {
       updateTab(activeTab.id, {
         status: 'loading',
         progress: 2,
+        resetProgress: true,
         step: 'Generating sample HK CSDI tile archive...',
         errorMessage: null,
       });
@@ -1221,13 +1267,47 @@ export default function App() {
     [updateTab],
   );
 
+  const handleCancelTileLoad = useCallback((tabId: string) => {
+    tileBatchAbortRef.current.get(tabId)?.abort();
+    tileBatchAbortRef.current.delete(tabId);
+    tileProgressReporterRef.current.get(tabId)?.reset();
+    tileProgressReporterRef.current.delete(tabId);
+    setTileLoadProgressByTab((prev) => ({ ...prev, [tabId]: null }));
+    setTabs((prev) =>
+      prev.map((t) => {
+        if (t.id !== tabId) return t;
+        const nextStatuses = { ...t.tileStatuses };
+        for (const [k, v] of Object.entries(nextStatuses)) {
+          if (v === 'loading') nextStatuses[k] = 'unloaded';
+        }
+        return { ...t, tileStatuses: nextStatuses };
+      }),
+    );
+  }, []);
+
   const handleLoadTile = useCallback(
-    async (tile: TileGroup) => {
+    async (
+      tile: TileGroup,
+      batchMeta?: { index: number; total: number; signal?: AbortSignal },
+    ) => {
       if (!activeTab) return;
       const tabId = activeTab.id;
       const rt = runtimeMapRef.current.get(tabId);
       if (!rt?.bundle) return;
       const bundle = rt.bundle;
+
+      let reporter = tileProgressReporterRef.current.get(tabId);
+      if (!reporter || !batchMeta) {
+        reporter = createMonotonicProgressReporter((upd) => {
+          setTileLoadProgressByTab((prev) => ({ ...prev, [tabId]: upd }));
+        });
+        tileProgressReporterRef.current.set(tabId, reporter);
+      }
+      const singleAbort = batchMeta?.signal ? null : new AbortController();
+      if (singleAbort) {
+        tileBatchAbortRef.current.set(tabId, singleAbort);
+      }
+      const activeSignal = batchMeta?.signal ?? singleAbort?.signal;
 
       setTabs((prev) =>
         prev.map((t) =>
@@ -1239,10 +1319,14 @@ export default function App() {
 
       try {
         await queueRef.current.enqueue(async () => {
+          if (activeSignal?.aborted) {
+            throw new DOMException('Loading cancelled', 'AbortError');
+          }
           setIsExtractingAny(true);
           try {
             const maxAniso = viewportRef.current?.getMaxAnisotropy() ?? 2;
             const curTab = activeTabRef.current;
+            const prefix = batchMeta ? `[${batchMeta.index}/${batchMeta.total}] ` : '';
             await loadTileIntoBundle(
               bundle,
               tile,
@@ -1250,14 +1334,43 @@ export default function App() {
               curTab?.axisMode ?? 'z-up',
               maxAniso,
               curTab?.wireframe ?? false,
+              (sub) => {
+                if (batchMeta && batchMeta.total > 0) {
+                  const base = ((batchMeta.index - 1) / batchMeta.total) * 100;
+                  const span = 100 / batchMeta.total;
+                  const pct = Math.min(99, Math.round(base + (sub.percent / 100) * span));
+                  reporter?.report({ percent: pct, step: `${prefix}${sub.step}` });
+                } else {
+                  reporter?.report({ percent: sub.percent, step: sub.step });
+                }
+              },
+              activeSignal,
             );
             syncStatsFromBundle(tabId, bundle);
             viewportRef.current?.requestRender();
+            if (!batchMeta) {
+              reporter?.reset();
+              tileProgressReporterRef.current.delete(tabId);
+              setTileLoadProgressByTab((prev) => ({ ...prev, [tabId]: null }));
+            }
           } finally {
             setIsExtractingAny(false);
+            if (singleAbort && tileBatchAbortRef.current.get(tabId) === singleAbort) {
+              tileBatchAbortRef.current.delete(tabId);
+            }
           }
         });
       } catch (err) {
+        if ((err as Error)?.name === 'AbortError') {
+          setTabs((prev) =>
+            prev.map((t) =>
+              t.id === tabId
+                ? { ...t, tileStatuses: { ...t.tileStatuses, [tile.id]: 'unloaded' } }
+                : t,
+            ),
+          );
+          return;
+        }
         const classified = {
           ...classifyRuntimeError(err, tile.objName, 'tile-load', {
             fileSizeBytes: bundle.archiveBytes,
@@ -1279,6 +1392,11 @@ export default function App() {
               : t,
           ),
         );
+        if (!batchMeta) {
+          reporter?.reset();
+          tileProgressReporterRef.current.delete(tabId);
+          setTileLoadProgressByTab((prev) => ({ ...prev, [tabId]: null }));
+        }
       }
     },
     [activeTab, syncStatsFromBundle],
@@ -1372,12 +1490,55 @@ export default function App() {
 
   const handleLoadAllTiles = useCallback(async () => {
     if (!activeTab) return;
-    const rt = runtimeMapRef.current.get(activeTab.id);
+    const tabId = activeTab.id;
+    const rt = runtimeMapRef.current.get(tabId);
     if (!rt?.bundle) return;
-    for (const tile of activeTab.tiles) {
-      if (!rt.bundle.loadedTiles.has(tile.id)) {
-        await handleLoadTile(tile);
+
+    const pendingTiles = activeTab.tiles.filter((tile) => !rt.bundle!.loadedTiles.has(tile.id));
+    if (pendingTiles.length === 0) return;
+
+    tileBatchAbortRef.current.get(tabId)?.abort();
+    const batchController = new AbortController();
+    tileBatchAbortRef.current.set(tabId, batchController);
+
+    const total = activeTab.tiles.length;
+    const alreadyLoaded = total - pendingTiles.length;
+    const reporter = createMonotonicProgressReporter((upd) => {
+      setTileLoadProgressByTab((prev) => ({ ...prev, [tabId]: upd }));
+    });
+    tileProgressReporterRef.current.set(tabId, reporter);
+
+    try {
+      for (let i = 0; i < pendingTiles.length; i++) {
+        if (batchController.signal.aborted) break;
+        const tile = pendingTiles[i];
+        await handleLoadTile(tile, {
+          index: alreadyLoaded + i + 1,
+          total,
+          signal: batchController.signal,
+        });
       }
+      if (!batchController.signal.aborted) {
+        reporter.report({
+          percent: 99,
+          step: `[${total}/${total}] [merge] Finalizing scene hierarchy & global bounding box...`,
+        });
+        reporter.report({
+          percent: 100,
+          step: `[${total}/${total}] [ready] Ready`,
+        });
+      }
+    } finally {
+      if (tileBatchAbortRef.current.get(tabId) === batchController) {
+        tileBatchAbortRef.current.delete(tabId);
+      }
+      setTimeout(() => {
+        setTileLoadProgressByTab((prev) =>
+          prev[tabId]?.percent === 100 || batchController.signal.aborted
+            ? { ...prev, [tabId]: null }
+            : prev,
+        );
+      }, 600);
     }
   }, [activeTab, handleLoadTile]);
 
@@ -2148,6 +2309,7 @@ export default function App() {
                   updateTab(activeTab.id, {
                     status: 'empty',
                     progress: 0,
+                    resetProgress: true,
                     step: '',
                     errorMessage: null,
                   });
@@ -2394,6 +2556,8 @@ export default function App() {
             onUnloadTile={handleUnloadTile}
             onLoadAll={() => void handleLoadAllTiles()}
             onUnloadAll={handleUnloadAllTiles}
+            loadProgress={tileLoadProgressByTab[activeTab.id] ?? null}
+            onCancelLoad={() => handleCancelTileLoad(activeTab.id)}
           />
         )}
 

@@ -387,9 +387,13 @@
     <div class="overlay-center hidden" id="progress-overlay">
       <div class="drop-card">
         <h2 id="progress-title">Extracting Archive...</h2>
-        <p id="progress-step">Queued...</p>
+        <p id="progress-step" style="font-family:monospace;font-size:12px;">Queued...</p>
         <div class="progress-bar-wrap"><div class="progress-bar-fill" id="progress-fill"></div></div>
-        <div style="font-size:12px;color:var(--muted);" id="progress-pct">0%</div>
+        <div style="display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--muted);margin-bottom:12px;">
+          <span>Monotonic progress</span>
+          <span id="progress-pct">0%</span>
+        </div>
+        <button class="action-btn" id="progress-cancel-btn" type="button" style="min-height:38px;padding:0 16px;">Cancel</button>
       </div>
     </div>
 
@@ -957,6 +961,34 @@ const tabs = [];
 let activeTabId = null;
 let saveTimer = null;
 let emptyGuideCollapsed = false;
+
+function yieldForPaint() {
+  return new Promise(resolve => setTimeout(resolve, 0));
+}
+
+function updateProgressDom(tab) {
+  if (!tab || activeTabId !== tab.id || tab.status !== 'loading') return;
+  const titleEl = document.getElementById('progress-title');
+  const stepEl = document.getElementById('progress-step');
+  const fillEl = document.getElementById('progress-fill');
+  const pctEl = document.getElementById('progress-pct');
+  if (titleEl) titleEl.textContent = 'Loading ' + tab.title;
+  if (stepEl) stepEl.textContent = tab.step || 'Processing...';
+  if (fillEl) fillEl.style.width = (tab.progress || 0) + '%';
+  if (pctEl) pctEl.textContent = (tab.progress || 0) + '%';
+}
+
+function setTabProgress(tab, percent, step, forceReset) {
+  if (!tab) return;
+  const clamped = Math.max(0, Math.min(100, Math.round(Number.isFinite(percent) ? percent : (tab.progress || 0))));
+  if (forceReset) {
+    tab.progress = clamped;
+  } else {
+    tab.progress = Math.max(tab.progress || 0, clamped);
+  }
+  if (step !== undefined) tab.step = step;
+  updateProgressDom(tab);
+}
 
 function createTab() {
   const id = 'tab-' + (nextTabSeq++);
@@ -1794,13 +1826,18 @@ async function quickPreviewTileForTab(tab, tile) {
   return stats;
 }
 
-async function loadSingleTileForTab(tab, tile) {
+async function loadSingleTileForTab(tab, tile, onSubProgress) {
   if (!tab.source || tab.loadedAssets.has(tile.id)) return;
   const pathMap = new Map(), baseMap = new Map(), blobUrls = [];
   const maps = tab.assetMaps;
   const yielder = createTimeSliceYielder();
+  const report = (pct, step) => {
+    if (typeof onSubProgress === 'function') onSubProgress(pct, step);
+    else setTabProgress(tab, pct, step);
+  };
 
   // Read only this tile's OBJ text lazily and strip comments/blank lines before parsing
+  report(30, '[' + tile.objName + '] [read] Reading OBJ geometry');
   const rawObjText = await tab.source.readText(tile.objPath);
   const cleanedObjText = preprocessObjText(rawObjText);
   const mtlLibMatch = rawObjText.slice(0, 4096).match(/^\s*mtllib\s+([^#\r\n]+)/im);
@@ -1816,6 +1853,7 @@ async function loadSingleTileForTab(tab, tile) {
   const texSet = new Set(tile.texPaths.length ? tile.texPaths : tab.unassignedTexs);
   let rawMtlText = '';
   if (mtlPaths.length && tab.source.hasFile(mtlPaths[0])) {
+    report(38, '[' + tile.objName + '] [read] Reading MTL definitions');
     rawMtlText = await tab.source.readText(mtlPaths[0]);
     if (maps) {
       for (const ref of extractMtlTexRefs(rawMtlText)) {
@@ -1825,13 +1863,15 @@ async function loadSingleTileForTab(tab, tile) {
     }
   }
   const texPaths = Array.from(texSet);
+  const totalTex = texPaths.length;
 
   let texBytes = 0;
-  for (let i = 0; i < texPaths.length;) {
+  for (let i = 0; i < totalTex;) {
     const cfg = getThrottleConfig();
-    const end = Math.min(texPaths.length, i + cfg.texBatch);
+    const end = Math.min(totalTex, i + cfg.texBatch);
     for (; i < end; i++) {
       const p = texPaths[i];
+      report(42 + Math.round((i / totalTex) * 26), '[' + tile.objName + '] [decode] Texture (' + (i + 1) + '/' + totalTex + ') · ' + baseName(p));
       if (!tab.source.hasFile(p)) continue;
       const mime = p.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
       const raw = await tab.source.readBlob(p, mime);
@@ -1842,6 +1882,7 @@ async function loadSingleTileForTab(tab, tile) {
       pathMap.set(normPath(p), url);
       if (!baseMap.has(baseName(p))) baseMap.set(baseName(p), url);
     }
+    report(42 + Math.round((end / totalTex) * 26), '[' + tile.objName + '] [decode] Textures decoded (' + end + '/' + totalTex + ')');
     await yielder.maybeYield(cfg.yieldBudgetMs, cfg.texPause);
   }
 
@@ -1856,6 +1897,7 @@ async function loadSingleTileForTab(tab, tile) {
 
   let mats = null;
   if (rawMtlText) {
+    report(72, '[' + tile.objName + '] [parse] Parsing MTL materials');
     const resolveTexUrl = (url) => {
       if (!url || url.startsWith('blob:') || url.startsWith('data:')) return url;
       const clean = url.split('?')[0].split('#')[0];
@@ -1882,19 +1924,25 @@ async function loadSingleTileForTab(tab, tile) {
       .join('\n');
     try {
       mats = new MTLLoader(manager).parse(cleanedMtl, '');
+      report(75, '[' + tile.objName + '] [upload] Preloading MTL textures for WebGL');
+      await yieldForPaint();
       mats.preload();
     } catch (mtlErr) {
       tab.issues.push(makeIssue('warning', 'MISSING_MTL', tile.objName, '.mtl 材質解析失敗', '讀取「' + mtlPaths[0] + '」失敗，模型將以預設灰白色顯示。', '請確認 .mtl 檔案格式正確。', mtlErr.message || String(mtlErr), tile.id));
     }
   }
+  report(78, '[' + tile.objName + '] [parse] Preprocessing & parsing OBJ geometry');
+  await yieldForPaint();
   const objLoader = new OBJLoader(manager);
   if (mats) objLoader.setMaterials(mats);
   const model = objLoader.parse(cleanedObjText);
 
   let verts = 0, tris = 0;
   const maxAniso = Math.min(4, renderer.capabilities.getMaxAnisotropy());
-  model.traverse(m => {
-    if (!m.isMesh) return;
+  const meshList = [];
+  model.traverse(m => { if (m.isMesh) meshList.push(m); });
+  for (let mi = 0; mi < meshList.length; mi++) {
+    const m = meshList[mi];
     const pos = m.geometry.getAttribute('position');
     if (pos) { verts += pos.count; tris += m.geometry.index ? Math.floor(m.geometry.index.count / 3) : Math.floor(pos.count / 3); }
     if (!m.geometry.getAttribute('normal')) m.geometry.computeVertexNormals();
@@ -1905,7 +1953,16 @@ async function loadSingleTileForTab(tab, tile) {
       if (mat.map) { mat.map.colorSpace = THREE.SRGBColorSpace; mat.map.anisotropy = maxAniso; mat.map.needsUpdate = true; if (mat.color) mat.color.setHex(0xffffff); }
       if ('wireframe' in mat) mat.wireframe = tab.wireframe;
     }
-  });
+    if ((mi + 1) % 32 === 0 && mi + 1 < meshList.length) {
+      report(80 + Math.round(((mi + 1) / meshList.length) * 15), '[' + tile.objName + '] [mesh] Meshes (' + (mi + 1) + '/' + meshList.length + ') · normals & bounds');
+      await yielder.maybeYield(16, 0);
+    }
+  }
+
+  report(96, '[' + tile.objName + '] [upload] Uploading GPU textures & configuring WebGL materials (' + meshList.length + ' meshes)');
+  await yieldForPaint();
+  report(98, '[' + tile.objName + '] [merge] Aligning HK1980 coordinates & centering scene');
+  await yieldForPaint();
 
   const rawBox = new THREE.Box3().setFromObject(model);
   if (!tab.sharedOrigin && !rawBox.isEmpty()) tab.sharedOrigin = rawBox.getCenter(new THREE.Vector3());
@@ -1915,7 +1972,7 @@ async function loadSingleTileForTab(tab, tile) {
   tab.modelObject.add(holder);
   alignTabModel(tab);
 
-  tab.loadedAssets.set(tile.id, { holder, blobUrls, verts, memBytes: verts * 32 + tris * 12 + texBytes, texCount: texPaths.length });
+  tab.loadedAssets.set(tile.id, { holder, blobUrls, verts, memBytes: verts * 32 + tris * 12 + texBytes, texCount: totalTex });
   recalcTabStats(tab);
 }
 
@@ -2048,13 +2105,21 @@ async function indexAndLoadSource(tab, source, skippedCount, initialLoadLimit) {
   const targetCount = Math.min(tab.tiles.length, Math.max(1, effectiveLimit));
 
   let loadedCount = 0;
+  const runGen = tab.loadGen = (tab.loadGen || 0) + 1;
   for (let i = 0; i < tab.tiles.length && loadedCount < targetCount; i++) {
+    if (tab.loadGen !== runGen || tab.status !== 'loading') return;
     const curTile = tab.tiles[i];
-    tab.step = 'Loading ' + curTile.objName + ' (' + (loadedCount + 1) + '/' + targetCount + ')';
-    tab.progress = 20 + Math.round((loadedCount / targetCount) * 75);
+    const tileTag = '[' + (loadedCount + 1) + '/' + targetCount + ']';
+    setTabProgress(tab, 20 + Math.round((loadedCount / targetCount) * 75), tileTag + ' [' + curTile.objName + '] [read] Preparing tile');
     renderUI();
     try {
-      await loadSingleTileForTab(tab, curTile);
+      await loadSingleTileForTab(tab, curTile, (subPct, subStep) => {
+        if (tab.loadGen !== runGen) return;
+        const base = 20 + (loadedCount / targetCount) * 75;
+        const span = 75 / targetCount;
+        const pct = Math.min(98, Math.round(base + ((subPct - 30) / 70) * span));
+        setTabProgress(tab, pct, tileTag + ' ' + subStep);
+      });
       tab.failedIds.delete(curTile.id);
       loadedCount++;
     } catch (tileErr) {
@@ -2066,6 +2131,10 @@ async function indexAndLoadSource(tab, source, skippedCount, initialLoadLimit) {
       if (targetCount > 1) loadedCount++;
     }
   }
+
+  if (tab.loadGen !== runGen || tab.status !== 'loading') return;
+  setTabProgress(tab, 99, '[' + targetCount + '/' + targetCount + '] [merge] Finalizing scene hierarchy & global bounding box...');
+  await yieldForPaint();
 
   if (tab.pendingRestoreCamera && Array.isArray(tab.pendingRestoreCamera.position) && Array.isArray(tab.pendingRestoreCamera.target)) {
     tab.camPos = [...tab.pendingRestoreCamera.position];
@@ -2079,7 +2148,8 @@ async function indexAndLoadSource(tab, source, skippedCount, initialLoadLimit) {
   tab.loadedTileNames = tab.tiles.filter(x => tab.loadedAssets.has(x.id)).map(x => x.objName);
   tab.drawerOpen = tab.tiles.length > 1 && window.innerWidth >= 640;
   tab.drawerView = 'tiles';
-  tab.status = 'ready'; tab.progress = 100; tab.step = 'Ready';
+  tab.status = 'ready';
+  setTabProgress(tab, 100, '[' + targetCount + '/' + targetCount + '] [ready] Ready');
   tab.fatalIssue = null;
   if (activeTabId === tab.id) switchTab(tab.id); else renderUI();
   saveSessionState();
@@ -2201,7 +2271,7 @@ async function handleZipFileForTab(tab, file, initialLoadLimit) {
           if (file.size <= 64 * 1024 * 1024) {
             const buffer = await readLocalFileWithFallback(file, (pct) => {
               tab.step = 'Reading file chunks (' + pct + '%)';
-              tab.progress = 5 + Math.round(pct * 0.08);
+              setTabProgress(tab, 5 + Math.round(pct * 0.08), 'Scanning Central Directory (' + fmtBytes(file.size || 0) + ') · ' + pct + '%');
               renderUI();
             });
             await handleZipBufferForTab(tab, buffer, file.name, initialLoadLimit);
@@ -2772,6 +2842,15 @@ const collapseBtn = document.getElementById('collapse-guide-btn');
 if (collapseBtn) collapseBtn.onclick = () => { emptyGuideCollapsed = true; renderUI(); };
 const expandBtn = document.getElementById('expand-guide-btn');
 if (expandBtn) expandBtn.onclick = () => { emptyGuideCollapsed = false; renderUI(); };
+const cancelProgressBtn = document.getElementById('progress-cancel-btn');
+if (cancelProgressBtn) cancelProgressBtn.onclick = () => {
+  const t = getActiveTab();
+  if (!t) return;
+  t.loadGen = (t.loadGen || 0) + 1;
+  t.status = 'empty';
+  setTabProgress(t, 0, '', true);
+  renderUI();
+};
 
 document.getElementById('pick-file-btn').onclick = (e) => {
   if (!validatePickerEl('zip')) e.preventDefault();
