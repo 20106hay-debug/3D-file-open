@@ -31,6 +31,7 @@ import {
   ZIP64_BOUNDARY_BYTES,
   disposeModelBundle,
   indexCsdiZipArchive,
+  readImageHeaderDimensions,
   readLocalFileBytesWithFallback,
 } from './zipSceneLoader';
 import {
@@ -1331,5 +1332,299 @@ test('20. Material batching (8-12/yield), signature deduplication, lightweight 1
   }
 });
 
+test('21. Hard per-material anti-deadlock: try/catch + timeout Lambert fallback, guaranteed 75% handoff, exact fn tracing, and O(N) preprocessObjText', async () => {
+  const THREE = await import('three');
+  const { MTLLoader } = await import('three/examples/jsm/loaders/MTLLoader.js');
+  const {
+    MATERIAL_ASSIGN_TIMEOUT_MS,
+    preloadMtlMaterialsBatched,
+    runMaterialCreateWithTimeout,
+  } = await import('./zipSceneLoader');
+  const { TextureUrlRegistry } = await import('./mtlPathResolver');
+  const { getThrottleConfig } = await import('./deviceProfiler');
+  const { preprocessObjText } = await import('./fastPipeline');
 
+  assert.equal(MATERIAL_ASSIGN_TIMEOUT_MS, 3000);
 
+  // 1. Direct timeout wrapper check
+  await assert.rejects(
+    () => runMaterialCreateWithTimeout(() => new Promise(() => {}), 30, 'material_112'),
+    /timeout after 30ms.*material_112/i,
+  );
+
+  // 2. preloadMtlMaterialsBatched with a valid mat, a throwing mat, and a never-resolving material_112
+  const mtlText = [
+    'newmtl material_0',
+    'Kd 0.7 0.7 0.7',
+    'newmtl material_err',
+    'Kd 0.6 0.6 0.6',
+    'newmtl material_112',
+    'Kd 0.5 0.5 0.5',
+  ].join('\n');
+  const materials = new MTLLoader().parse(mtlText, '');
+  const registry = new TextureUrlRegistry();
+  const issues: import('./tileDiagnostics').TileDiagnosticIssue[] = [];
+  const updates: Array<{ percent: number; step: string }> = [];
+  const stages: string[] = [];
+
+  const res = await preloadMtlMaterialsBatched({
+    materials,
+    registry,
+    urlLabelMap: new Map(),
+    tileId: 'tile-290-deadlock',
+    tileName: 'Tile_+290_+092.obj',
+    getThrottle: () => getThrottleConfig('turbo', 4, true),
+    onProgress: (u) => updates.push(u),
+    onStage: (fnName) => stages.push(fnName),
+    tileIssues: issues,
+    materialTimeoutMs: 40,
+    createMaterialFn: (matName) => {
+      if (matName === 'material_err') throw new Error('Simulated GPU shader boom');
+      if (matName === 'material_112') return new Promise(() => {}); // Never resolves!
+      return materials.create(matName);
+    },
+  });
+
+  assert.equal(res.createdMaterialCount, 1);
+  assert.equal(res.fallbackMaterialCount, 2);
+  assert.deepEqual(res.stalledMaterials, ['material_err', 'material_112']);
+  assert.ok(materials.materials.material_err instanceof THREE.MeshLambertMaterial);
+  assert.strictEqual(materials.materials.material_err, materials.materials.material_112);
+  assert.equal(materials.materials.material_err.name, 'csdi_fallback_lambert');
+  assert.equal(issues.length, 2);
+  assert.ok(stages.includes('preloadMtlMaterialsBatched:createMaterial(material_112)'));
+  assert.ok(stages.includes('preloadMtlMaterialsBatched:handoff'));
+  const lastUpdate = updates[updates.length - 1];
+  assert.equal(lastUpdate.percent, 78);
+  assert.ok(lastUpdate.step.includes('handoff -> preprocessObjText'));
+  assert.ok(lastUpdate.step.includes('2 fallback'));
+
+  // 3. Linear O(N) preprocessObjText sanity check (10k lines without '#' completes quickly)
+  const lines: string[] = [];
+  for (let i = 0; i < 10000; i++) {
+    lines.push(`v ${i} 1.25 3.5`);
+  }
+  lines.push('v 1 2 3 # trailing comment');
+  const t0 = Date.now();
+  const cleaned = preprocessObjText(lines.join('\n'));
+  const elapsedMs = Date.now() - t0;
+  assert.ok(elapsedMs < 1500, `preprocessObjText should be linear and fast, took ${elapsedMs}ms`);
+  assert.ok(cleaned.endsWith('v 1 2 3'));
+  assert.ok(!cleaned.includes('trailing comment'));
+
+  // 4. Static parity check across loader & standalone HTML
+  const fs = await import('fs');
+  const loaderSrc = fs.readFileSync('src/utils/zipSceneLoader.ts', 'utf-8');
+  const standaloneHtml = fs.readFileSync('public/csdi-3d-viewer.html', 'utf-8');
+  for (const token of [
+    'MATERIAL_ASSIGN_TIMEOUT_MS = 3000',
+    'runMaterialCreateWithTimeout',
+    'csdi_fallback_lambert',
+    'preloadMtlMaterialsBatched:handoff',
+    'handoff ->',
+  ]) {
+    assert.ok(loaderSrc.includes(token), `zipSceneLoader.ts must include ${token}`);
+    assert.ok(standaloneHtml.includes(token), `public/csdi-3d-viewer.html must include ${token}`);
+  }
+
+  res.disposeTextures();
+});
+
+test('22. Preventive hardening: ZIP64 serial read queue + LRU cache, session texture cache, decode concurrency, GPU watermark, 150ms progress throttle, and Cancel z-45 clearance', async () => {
+  const {
+    BoundedLruCache,
+    PROGRESS_THROTTLE_MS,
+    clearSessionTextureCache,
+    computeTabsToEvictForGpuLimit,
+    createThrottledProgressReporter,
+    createZipJsArchiveSource,
+    getSessionTextureCache,
+    getSessionTextureCacheStats,
+    resolveDecodeConcurrency,
+  } = await import('./zipSceneLoader');
+  const { getThrottleConfig } = await import('./deviceProfiler');
+
+  assert.equal(PROGRESS_THROTTLE_MS, 150);
+
+  // 1. BoundedLruCache evicts oldest by count and byte ceiling, refreshes recency on get()
+  const lru = new BoundedLruCache<string>(2, 10);
+  lru.set('a', 'A', 4);
+  lru.set('b', 'B', 4);
+  assert.equal(lru.get('a'), 'A'); // refresh 'a' so 'b' is oldest
+  lru.set('c', 'C', 4); // evicts 'b'
+  assert.equal(lru.get('b'), undefined);
+  assert.equal(lru.get('a'), 'A');
+  assert.equal(lru.get('c'), 'C');
+  lru.clear();
+  assert.equal(lru.getStats().items, 0);
+
+  // 2. createZipJsArchiveSource serializes concurrent reads (maxInFlight === 1) & reuses cached blobs
+  let activeReads = 0;
+  let maxActiveReads = 0;
+  let readCalls = 0;
+  const makeFakeEntry = (name: string) =>
+    ({
+      filename: name,
+      directory: false,
+      getData: async () => {
+        readCalls += 1;
+        activeReads += 1;
+        maxActiveReads = Math.max(maxActiveReads, activeReads);
+        await new Promise((r) => setTimeout(r, 15));
+        activeReads -= 1;
+        return new Blob([`payload:${name}`], { type: 'image/png' });
+      },
+    }) as unknown as import('@zip.js/zip.js').FileEntry;
+
+  const entriesMap = new Map([
+    ['t1.png', makeFakeEntry('t1.png')],
+    ['t2.png', makeFakeEntry('t2.png')],
+    ['t3.png', makeFakeEntry('t3.png')],
+  ]);
+  const src = createZipJsArchiveSource(
+    entriesMap,
+    [
+      { path: 't1.png', sizeBytes: 12 },
+      { path: 't2.png', sizeBytes: 12 },
+      { path: 't3.png', sizeBytes: 12 },
+    ],
+    { fileSizeBytes: 36, isZip64: false, engine: 'zip.js' },
+  );
+  await Promise.all([
+    src.readBlob('t1.png', 'image/png'),
+    src.readBlob('t2.png', 'image/png'),
+    src.readBlob('t3.png', 'image/png'),
+    src.readBlob('t1.png', 'image/png'), // duplicate -> deduplicated by queue double-check/LRU
+  ]);
+  assert.equal(maxActiveReads, 1, 'ZIP64 reads must be serialized (max concurrency 1)');
+  assert.equal(readCalls, 3, 'Duplicate readBlob on same entry must reuse LRU cache');
+  src.clearCache?.();
+
+  // 3. Session texture cache stores and clears cleanly
+  clearSessionTextureCache();
+  getSessionTextureCache().set('k1', { blob: new Blob(['x']), width: 64, height: 64 }, 1);
+  assert.equal(getSessionTextureCacheStats().items, 1);
+  clearSessionTextureCache();
+  assert.equal(getSessionTextureCacheStats().items, 0);
+
+  // 4. resolveDecodeConcurrency caps safely by mode & device memory
+  assert.equal(resolveDecodeConcurrency(getThrottleConfig('power-save', 1, false), 8), 1);
+  assert.equal(resolveDecodeConcurrency(getThrottleConfig('balanced', 1, false), 2), 1);
+  assert.equal(resolveDecodeConcurrency(getThrottleConfig('balanced', 1, false), 8), 2);
+  assert.equal(resolveDecodeConcurrency(getThrottleConfig('turbo', 2, false), 8), 3);
+  assert.equal(resolveDecodeConcurrency(getThrottleConfig('turbo', 2, false), 4), 2);
+  assert.equal(resolveDecodeConcurrency(getThrottleConfig('turbo', 2, false), 2), 1);
+
+  // 5. Multi-tab GPU watermark evicts oldest inactive tabs, never active tab
+  const evicted = computeTabsToEvictForGpuLimit(
+    [
+      { tabId: 'tab-old', lastActiveAt: 100, loadedTileCount: 2 },
+      { tabId: 'tab-mid', lastActiveAt: 200, loadedTileCount: 1 },
+      { tabId: 'tab-active', lastActiveAt: 300, loadedTileCount: 3 },
+      { tabId: 'tab-empty', lastActiveAt: 50, loadedTileCount: 0 },
+    ],
+    'tab-active',
+    2,
+  );
+  assert.deepEqual(evicted, ['tab-old']);
+
+  // 6. Throttled progress reporter suppresses bursts & flushes stage milestones immediately
+  const seen: Array<{ percent: number; step: string }> = [];
+  const tRep = createThrottledProgressReporter((u) => seen.push(u), 150);
+  tRep.report({ percent: 42, step: '[Tile] [decode] Texture (1/113)' });
+  tRep.report({ percent: 43, step: '[Tile] [decode] Texture (2/113)' });
+  tRep.report({ percent: 44, step: '[Tile] [decode] Texture (3/113)' });
+  assert.equal(seen.length, 1, 'Rapid intermediate decode updates should be throttled');
+  tRep.report({ percent: 72, step: '[Tile] [upload] Preloading MTL textures' }); // stage milestone
+  assert.equal(seen.length, 2, 'Stage transition must flush immediately');
+  tRep.report({ percent: 73, step: '[Tile] [upload] Texture (1/113)' });
+  tRep.flush();
+  assert.equal(seen.length, 3, 'flush() must emit pending trailing update');
+  tRep.reset();
+
+  // 7. Static checks for Cancel clearance & standalone parity
+  const fs = await import('fs');
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf-8');
+  const drawerSrc = fs.readFileSync('src/components/TileDrawer.tsx', 'utf-8');
+  const standaloneHtml = fs.readFileSync('public/csdi-3d-viewer.html', 'utf-8');
+  assert.ok(appSrc.includes('z-45'), 'App loading overlay must sit at z-45 above z-35 bottom dock');
+  assert.ok(appSrc.includes('loading-cancel-btn'));
+  assert.ok(appSrc.includes('clearSessionTextureCache'));
+  assert.ok(appSrc.includes('enforceGpuTabWatermark'));
+  assert.ok(drawerSrc.includes('pb-24 sm:pb-4'));
+  assert.ok(standaloneHtml.includes('z-index: 45'));
+  assert.ok(standaloneHtml.includes('clearSessionTexCache'));
+  assert.ok(standaloneHtml.includes('resolveDecodeConcurrency'));
+  assert.ok(standaloneHtml.includes('createThrottledReport'));
+  assert.ok(standaloneHtml.includes("resizeQuality: 'medium'"));
+});
+
+test('23. Fast header-only image dimension parser, single-pass decode, opaque PNG->JPEG encode, and mobile Cancel safe padding', async () => {
+  // PNG 1024x512
+  const png = new Uint8Array(24);
+  png.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+  const pngView = new DataView(png.buffer);
+  pngView.setUint32(16, 1024, false);
+  pngView.setUint32(20, 512, false);
+  assert.deepEqual(await readImageHeaderDimensions(new Blob([png], { type: 'image/png' })), {
+    width: 1024,
+    height: 512,
+  });
+
+  // GIF89a 640x480
+  const gif = new Uint8Array(10);
+  gif.set([0x47, 0x49, 0x46, 0x38, 0x39, 0x61], 0);
+  const gifView = new DataView(gif.buffer);
+  gifView.setUint16(6, 640, true);
+  gifView.setUint16(8, 480, true);
+  assert.deepEqual(await readImageHeaderDimensions(new Blob([gif], { type: 'image/gif' })), {
+    width: 640,
+    height: 480,
+  });
+
+  // JPEG SOF0 2048x1536 (after APP0 segment)
+  const jpg = new Uint8Array([
+    0xff, 0xd8, // SOI
+    0xff, 0xe0, 0x00, 0x06, 0x4a, 0x46, 0x49, 0x46, // APP0 len=6
+    0xff, 0xc0, 0x00, 0x0b, 0x08, // SOF0 len=11, precision=8
+    0x06, 0x00, // height=1536
+    0x08, 0x00, // width=2048
+    0x03, 0x01, 0x11, 0x00,
+  ]);
+  assert.deepEqual(await readImageHeaderDimensions(new Blob([jpg], { type: 'image/jpeg' })), {
+    width: 2048,
+    height: 1536,
+  });
+
+  // WebP VP8X 3000x2000
+  const webp = new Uint8Array(30);
+  webp.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+  webp.set([0x57, 0x45, 0x42, 0x50], 8); // WEBP
+  webp.set([0x56, 0x50, 0x38, 0x58], 12); // VP8X
+  const w1 = 3000 - 1;
+  const h1 = 2000 - 1;
+  webp[24] = w1 & 0xff;
+  webp[25] = (w1 >> 8) & 0xff;
+  webp[26] = (w1 >> 16) & 0xff;
+  webp[27] = h1 & 0xff;
+  webp[28] = (h1 >> 8) & 0xff;
+  webp[29] = (h1 >> 16) & 0xff;
+  assert.deepEqual(await readImageHeaderDimensions(new Blob([webp], { type: 'image/webp' })), {
+    width: 3000,
+    height: 2000,
+  });
+
+  // Invalid / truncated input falls back safely to null
+  assert.equal(await readImageHeaderDimensions(new Blob([new Uint8Array([1, 2, 3])])), null);
+
+  // Parity checks across React app & standalone HTML
+  const loaderSrc = fs.readFileSync('src/utils/zipSceneLoader.ts', 'utf-8');
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf-8');
+  const standaloneHtml = fs.readFileSync('public/csdi-3d-viewer.html', 'utf-8');
+  assert.ok(loaderSrc.includes("premultiplyAlpha: 'none'"));
+  assert.ok(loaderSrc.includes('hasAlphaChannelFast'));
+  assert.ok(appSrc.includes('pb-[calc(11rem+env(safe-area-inset-bottom))]'));
+  assert.ok(standaloneHtml.includes('readImgHeaderDims'));
+  assert.ok(standaloneHtml.includes('hasAlphaFast'));
+  assert.ok(standaloneHtml.includes('calc(140px + env(safe-area-inset-bottom, 0px))'));
+});

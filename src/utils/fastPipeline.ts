@@ -86,27 +86,22 @@ export function preprocessObjText(raw: string): string {
 
     // Skip blank lines and comment lines (#)
     if (start < end && raw.charCodeAt(start) !== 35 /* # */) {
+      // Slice the current line first so searching '#' is strictly O(N) across huge OBJ files
+      let line = raw.slice(start, end);
+      const hashIdx = line.indexOf('#');
+      if (hashIdx !== -1) {
+        line = line.slice(0, hashIdx);
+      }
       // Trim trailing whitespace
-      while (end > start) {
-        const c = raw.charCodeAt(end - 1);
-        if (c === 32 || c === 9 || c === 13) end--;
+      let lineEnd = line.length;
+      while (lineEnd > 0) {
+        const c = line.charCodeAt(lineEnd - 1);
+        if (c === 32 || c === 9 || c === 13) lineEnd--;
         else break;
       }
-
-      // Strip inline comment if present
-      const hashIdx = raw.indexOf('#', start);
-      if (hashIdx !== -1 && hashIdx < end) {
-        end = hashIdx;
-        while (end > start) {
-          const c = raw.charCodeAt(end - 1);
-          if (c === 32 || c === 9 || c === 13) end--;
-          else break;
-        }
-      }
-
-      if (start < end) {
+      if (lineEnd > 0) {
+        if (lineEnd < line.length) line = line.slice(0, lineEnd);
         // Collapse repeated horizontal spaces/tabs in one small slice
-        const line = raw.slice(start, end);
         out.push(line.indexOf('  ') !== -1 || line.indexOf('\t') !== -1 ? line.replace(/[ \t]+/g, ' ') : line);
       }
     }

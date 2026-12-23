@@ -94,8 +94,8 @@ export function buildStandaloneSingleFileHtml(): string {
     }
     .overlay-center {
       position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
-      padding: 16px 16px 88px 16px; z-index: 20; pointer-events: none; overflow-y: auto;
-      background: rgba(9, 13, 22, 0.75);
+      padding: 16px 16px calc(140px + env(safe-area-inset-bottom, 0px)) 16px; z-index: 45; pointer-events: none; overflow-y: auto;
+      background: rgba(9, 13, 22, 0.78);
     }
     .overlay-center > * {
       pointer-events: auto;
@@ -1815,10 +1815,54 @@ function applyWireframe(root, enabled) {
 }
 
 const MTL_TEXTURE_TIMEOUT_MS = 8000;
+const MATERIAL_ASSIGN_TIMEOUT_MS = 3000;
 const POST_MTL_STAGE_TIMEOUT_MS = 15000;
 const SAFE_MAX_TEXTURE_PX = 2048;
 const HEAVY_TILE_TEXTURE_THRESHOLD = 100;
 const MTL_MAP_PROPS = new Set(['map_ka', 'map_kd', 'map_ks', 'map_ke', 'map_ns', 'map_d', 'map_bump', 'bump', 'disp', 'decal', 'refl', 'norm']);
+
+function runMaterialCreateWithTimeout(fn, timeoutMs, matName, isCancelled) {
+  if (isCancelled && isCancelled()) return Promise.reject(new DOMException('Loading cancelled', 'AbortError'));
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (cancelPoll) clearInterval(cancelPoll);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error('Material create timeout after ' + timeoutMs + 'ms in createMaterial(' + matName + ')'));
+    }, timeoutMs);
+    const cancelPoll = isCancelled ? setInterval(() => {
+      if (isCancelled() && !settled) {
+        settled = true;
+        cleanup();
+        reject(new DOMException('Loading cancelled', 'AbortError'));
+      }
+    }, 150) : null;
+    try {
+      const res = fn();
+      if (res && typeof res.then === 'function') {
+        Promise.resolve(res).then(
+          (val) => { if (settled) return; settled = true; cleanup(); resolve(val); },
+          (err) => { if (settled) return; settled = true; cleanup(); reject(err); }
+        );
+      } else {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(res);
+      }
+    } catch (err) {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    }
+  });
+}
 
 function waitPaintSafe(fb) {
   return new Promise((res) => {
@@ -1899,18 +1943,154 @@ function resolveMtlConcurrency(cfg) {
   return Math.max(1, Math.min(2, Math.floor(cfg.texBatch || 1)));
 }
 
+const PROGRESS_THROTTLE_MS = 150;
+const MAX_CACHEABLE_BYTES = 6 * 1024 * 1024;
+const SESSION_TEX_CACHE = new Map();
+let sessionTexCacheBytes = 0;
+function getSessionTex(k) {
+  const hit = SESSION_TEX_CACHE.get(k);
+  if (!hit) return null;
+  SESSION_TEX_CACHE.delete(k);
+  SESSION_TEX_CACHE.set(k, hit);
+  return hit;
+}
+function setSessionTex(k, val, sz) {
+  if (sz > MAX_CACHEABLE_BYTES || sz > 96 * 1024 * 1024) return;
+  while (SESSION_TEX_CACHE.size > 0 && (SESSION_TEX_CACHE.size >= 180 || sessionTexCacheBytes + sz > 96 * 1024 * 1024)) {
+    const oldestKey = SESSION_TEX_CACHE.keys().next().value;
+    const oldVal = SESSION_TEX_CACHE.get(oldestKey);
+    if (oldVal) sessionTexCacheBytes = Math.max(0, sessionTexCacheBytes - (oldVal.sizeBytes || 0));
+    SESSION_TEX_CACHE.delete(oldestKey);
+  }
+  SESSION_TEX_CACHE.set(k, { ...val, sizeBytes: sz });
+  sessionTexCacheBytes += sz;
+}
+function clearSessionTexCache() {
+  SESSION_TEX_CACHE.clear();
+  sessionTexCacheBytes = 0;
+}
+function resolveDecodeConcurrency(cfg) {
+  if (!cfg || cfg.mode === 'power-save') return 1;
+  const mem = typeof navigator !== 'undefined' && navigator.deviceMemory ? Number(navigator.deviceMemory) : 4;
+  if (cfg.mode === 'balanced') return mem <= 3 ? 1 : 2;
+  if (mem <= 3) return 1;
+  return mem >= 6 ? 3 : 2;
+}
+function createThrottledReport(fn, minMs) {
+  let lastAt = 0, lastTag = '', pending = null, timer = null;
+  const tagOf = (s) => { const m = (s || '').match(/\\[(read|decode|parse|upload|mesh|merge|ready|warn)\\]/i); return m ? m[1].toLowerCase() : ''; };
+  const emit = (pct, step) => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    pending = null; lastAt = Date.now(); lastTag = tagOf(step); fn(pct, step);
+  };
+  return {
+    report(pct, step) {
+      const tag = tagOf(step), now = Date.now();
+      const milestone = pct <= 0 || pct >= 100 || pct === 78 || pct === 96 || pct === 99 || tag === 'warn' || (tag && tag !== lastTag) || lastAt === 0;
+      if (milestone || now - lastAt >= minMs) { emit(pct, step); return; }
+      pending = { pct, step };
+      if (!timer) timer = setTimeout(() => { timer = null; if (pending) emit(pending.pct, pending.step); }, Math.max(16, minMs - (now - lastAt)));
+    },
+    flush() { if (pending) emit(pending.pct, pending.step); else if (timer) { clearTimeout(timer); timer = null; } },
+    reset() { if (timer) { clearTimeout(timer); timer = null; } pending = null; lastAt = 0; lastTag = ''; }
+  };
+}
+async function readImgHeaderDims(blob) {
+  try {
+    const buf = new Uint8Array(await blob.slice(0, 65536).arrayBuffer());
+    const len = buf.length;
+    if (len < 10) return null;
+    if (len >= 24 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+      const w = ((buf[16] << 24) | (buf[17] << 16) | (buf[18] << 8) | buf[19]) >>> 0;
+      const h = ((buf[20] << 24) | (buf[21] << 16) | (buf[22] << 8) | buf[23]) >>> 0;
+      return w > 0 && h > 0 ? { w, h } : null;
+    }
+    if (len >= 10 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) {
+      const w = buf[6] | (buf[7] << 8), h = buf[8] | (buf[9] << 8);
+      return w > 0 && h > 0 ? { w, h } : null;
+    }
+    if (len >= 30 && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 && buf[8] === 0x57 && buf[9] === 0x45) {
+      const tag = String.fromCharCode(buf[12], buf[13], buf[14], buf[15]);
+      if (tag === 'VP8X') {
+        const w = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+        const h = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+        return w > 0 && h > 0 ? { w, h } : null;
+      }
+      if (tag === 'VP8 ' && buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a) {
+        return { w: (buf[26] | (buf[27] << 8)) & 0x3fff, h: (buf[28] | (buf[29] << 8)) & 0x3fff };
+      }
+      if (tag === 'VP8L' && len >= 25 && buf[20] === 0x2f) {
+        const b1 = buf[21], b2 = buf[22], b3 = buf[23], b4 = buf[24];
+        return { w: 1 + (((b2 & 0x3f) << 8) | b1), h: 1 + (((b4 & 0x0f) << 10) | (b3 << 2) | ((b2 & 0xc0) >> 6)) };
+      }
+    }
+    if (buf[0] === 0xff && buf[1] === 0xd8) {
+      let i = 2;
+      while (i + 9 < len) {
+        if (buf[i] !== 0xff) { i += 1; continue; }
+        while (i < len && buf[i] === 0xff) i += 1;
+        if (i >= len) return null;
+        const m = buf[i++];
+        if (m === 0xd9 || m === 0xda) return null;
+        if (m === 0x01 || (m >= 0xd0 && m <= 0xd7)) continue;
+        if (i + 2 > len) return null;
+        const seg = (buf[i] << 8) | buf[i + 1];
+        if (seg < 2 || i + seg > len) return null;
+        if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) {
+          const h = (buf[i + 3] << 8) | buf[i + 4], w = (buf[i + 5] << 8) | buf[i + 6];
+          return w > 0 && h > 0 ? { w, h } : null;
+        }
+        i += seg;
+      }
+    }
+  } catch (e) {}
+  return null;
+}
+function hasAlphaFast(cv) {
+  try {
+    const p = document.createElement('canvas'); p.width = 32; p.height = 32;
+    const ctx = p.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return true;
+    ctx.drawImage(cv, 0, 0, 32, 32);
+    const d = ctx.getImageData(0, 0, 32, 32).data;
+    p.width = 0; p.height = 0;
+    for (let i = 3; i < d.length; i += 4) if (d[i] < 250) return true;
+    return false;
+  } catch (e) { return true; }
+}
 async function downscaleIfNeeded(blob, maxTex, mime) {
   const safeMax = resolveSafeMaxTex(maxTex);
+  const hdr = await readImgHeaderDims(blob);
+  if (hdr) {
+    if (hdr.w <= safeMax && hdr.h <= safeMax) return { blob, w: hdr.w, h: hdr.h };
+    if (typeof createImageBitmap !== 'function') return { blob, w: hdr.w, h: hdr.h };
+    const s = safeMax / Math.max(hdr.w, hdr.h);
+    const nw = Math.max(1, Math.round(hdr.w * s)), nh = Math.max(1, Math.round(hdr.h * s));
+    let src = null;
+    try { src = await createImageBitmap(blob, { resizeWidth: nw, resizeHeight: nh, resizeQuality: 'medium', colorSpaceConversion: 'none', premultiplyAlpha: 'none' }); } catch (e) { try { src = await createImageBitmap(blob); } catch (e2) { src = null; } }
+    if (!src) return { blob, w: hdr.w, h: hdr.h };
+    const cv = document.createElement('canvas'); cv.width = nw; cv.height = nh;
+    const ctx = cv.getContext('2d');
+    if (ctx) { ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'medium'; ctx.drawImage(src, 0, 0, nw, nh); }
+    src.close();
+    const enc = (mime === 'image/png' && hasAlphaFast(cv)) ? 'image/png' : 'image/jpeg';
+    const out = await new Promise(r => cv.toBlob(b => r(b || blob), enc, 0.86));
+    cv.width = 0; cv.height = 0;
+    return { blob: out, w: nw, h: nh };
+  }
   if (typeof createImageBitmap !== 'function') return { blob, w: 512, h: 512 };
-  const bmp = await createImageBitmap(blob);
+  let bmp;
+  try { bmp = await createImageBitmap(blob, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' }); } catch (e) { bmp = await createImageBitmap(blob); }
   const w = bmp.width, h = bmp.height;
   if (w <= safeMax && h <= safeMax) { bmp.close(); return { blob, w, h }; }
   const s = safeMax / Math.max(w, h);
   const nw = Math.max(1, Math.round(w * s)), nh = Math.max(1, Math.round(h * s));
   const cv = document.createElement('canvas'); cv.width = nw; cv.height = nh;
-  cv.getContext('2d').drawImage(bmp, 0, 0, nw, nh);
+  const ctx = cv.getContext('2d');
+  if (ctx) { ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'medium'; ctx.drawImage(bmp, 0, 0, nw, nh); }
   bmp.close();
-  const out = await new Promise(r => cv.toBlob(b => r(b || blob), mime === 'image/png' ? 'image/png' : 'image/jpeg', 0.88));
+  const enc = (mime === 'image/png' && hasAlphaFast(cv)) ? 'image/png' : 'image/jpeg';
+  const out = await new Promise(r => cv.toBlob(b => r(b || blob), enc, 0.86));
   cv.width = 0; cv.height = 0;
   return { blob: out, w: nw, h: nh };
 }
@@ -2000,6 +2180,7 @@ async function preloadMtlMaterialsBatched(opts) {
   let settledCount = 0;
   let nextIdx = 0;
   let dummyTex = null;
+  let sharedFallbackMat = null;
   let texturesDisposed = false;
   const disposeTextures = () => {
     if (texturesDisposed) return;
@@ -2007,6 +2188,7 @@ async function preloadMtlMaterialsBatched(opts) {
     loadedTextures.forEach((tex) => { try { tex.dispose(); } catch (e) {} });
     loadedTextures.clear();
     if (dummyTex) { try { dummyTex.dispose(); } catch (e) {} dummyTex = null; }
+    if (sharedFallbackMat) { try { sharedFallbackMat.dispose(); } catch (e) {} sharedFallbackMat = null; }
   };
   const checkCancel = () => {
     if (isCancelled && isCancelled()) throw new DOMException('Loading cancelled', 'AbortError');
@@ -2094,8 +2276,18 @@ async function preloadMtlMaterialsBatched(opts) {
       bucket[ref.prop.toLowerCase()] = ref.resolvedUrl;
     }
     const sharedBySig = new Map();
+    if (!mats.materials) mats.materials = {};
+    const getFallbackLambert = () => {
+      if (!sharedFallbackMat) {
+        sharedFallbackMat = new THREE.MeshLambertMaterial({ name: 'csdi_fallback_lambert', color: 0xd1d5db, side: THREE.DoubleSide });
+      }
+      return sharedFallbackMat;
+    };
+    const onStage = opts.onStage;
+    let fallbackCount = 0;
     const totalMats = matNames.length;
     if (totalMats > 0) {
+      if (onStage) onStage('preloadMtlMaterialsBatched:assignMaterials(0/' + totalMats + ')', 77);
       report(77, '[' + tile.objName + '] [upload] Assigning materials (0/' + totalMats + ')' + (texPolicy.lightweight ? ' · light-tex' : ''));
       await waitPaintSafe(40);
     }
@@ -2108,16 +2300,51 @@ async function preloadMtlMaterialsBatched(opts) {
         mats.materials[mn] = existing;
         reusedCount += 1;
       } else {
-        const created = mats.create(mn);
-        if (created) sharedBySig.set(sig, created);
+        if (onStage) onStage('preloadMtlMaterialsBatched:createMaterial(' + mn + ')', 77);
+        try {
+          const created = await runMaterialCreateWithTimeout(() => mats.create(mn), MATERIAL_ASSIGN_TIMEOUT_MS, mn, isCancelled);
+          checkCancel();
+          if (created) {
+            mats.materials[mn] = created;
+            sharedBySig.set(sig, created);
+          } else {
+            throw new Error('createMaterial(' + mn + ') returned empty material');
+          }
+        } catch (matErr) {
+          if (matErr && matErr.name === 'AbortError') throw matErr;
+          fallbackCount += 1;
+          mats.materials[mn] = getFallbackLambert();
+          const detail = matErr && matErr.message ? matErr.message : String(matErr);
+          const timedOut = /timeout/i.test(detail);
+          try { console.warn('[CSDI-3D] Material fallback in preloadMtlMaterialsBatched:createMaterial(' + mn + '): ' + detail); } catch (e) {}
+          tab.issues.push(makeIssue(
+            'warning',
+            'TILE_LOAD_ERROR',
+            tile.objName,
+            timedOut ? '材質建構逾時（已改用備援材質）' : '材質掛載失敗（已改用備援材質）',
+            timedOut
+              ? '材質「' + mn + '」於 preloadMtlMaterialsBatched:createMaterial 超過 3s 未回應，已切換至共用 Lambert 備援材質以免卡死。'
+              : '材質「' + mn + '」於 preloadMtlMaterialsBatched:createMaterial 發生例外，已切換至共用 Lambert 備援材質繼續載入。',
+            '建議切換至「Power Save」或檢查對應 .mtl 項目格式。',
+            detail,
+            tile.id
+          ));
+        }
       }
       const batchSize = resolveMaterialAssignBatchSize(getThrottleConfig());
       if ((i + 1) % batchSize === 0 || i + 1 === totalMats) {
         const reusedTag = reusedCount > 0 ? ' · ' + reusedCount + ' shared' : '';
-        report(77, '[' + tile.objName + '] [upload] Assigning materials (' + (i + 1) + '/' + totalMats + ') · ' + mn + reusedTag);
+        const fbTag = fallbackCount > 0 ? ' · ' + fallbackCount + ' fallback' : '';
+        report(77, '[' + tile.objName + '] [upload] Assigning materials (' + (i + 1) + '/' + totalMats + ') · ' + mn + reusedTag + fbTag);
         await yieldForPaint();
       }
     }
+    checkCancel();
+    if (onStage) onStage('preloadMtlMaterialsBatched:handoff', 78);
+    const finalReused = reusedCount > 0 ? ' · ' + reusedCount + ' shared' : '';
+    const finalFb = fallbackCount > 0 ? ' · ' + fallbackCount + ' fallback' : '';
+    report(78, '[' + tile.objName + '] [upload] Materials ready (' + totalMats + '/' + totalMats + finalReused + finalFb + ') · handoff -> OBJLoader.parse');
+    await waitPaintSafe(40);
   } catch (err) {
     disposeTextures();
     throw err;
@@ -2180,25 +2407,45 @@ async function loadSingleTileForTab(tab, tile, onSubProgress, isCancelled) {
   const totalTex = texPaths.length;
 
   let texBytes = 0;
-  for (let i = 0; i < totalTex;) {
-    const cfg = getThrottleConfig();
-    const end = Math.min(totalTex, i + cfg.texBatch);
-    for (; i < end; i++) {
-      const p = texPaths[i];
-      report(42 + Math.round((i / totalTex) * 26), '[' + tile.objName + '] [decode] Texture (' + (i + 1) + '/' + totalTex + ') · ' + baseName(p));
-      if (!tab.source.hasFile(p)) continue;
-      const mime = p.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
-      const raw = await tab.source.readBlob(p, mime);
-      const { blob, w, h } = await downscaleIfNeeded(raw, cfg.maxTex, mime);
-      texBytes += Math.round(w * h * 4 * 1.33);
-      const url = URL.createObjectURL(blob);
-      blobUrls.push(url);
-      urlLabelMap.set(url, baseName(p));
-      pathMap.set(normPath(p), url);
-      if (!baseMap.has(baseName(p))) baseMap.set(baseName(p), url);
+  if (totalTex > 0) {
+    const tReport = createThrottledReport(report, PROGRESS_THROTTLE_MS);
+    let processed = 0, cacheHits = 0;
+    const archKey = (tab.fileName || tab.title || 'zip') + '|' + (tab.archiveBytes || 0);
+    while (processed < totalTex) {
+      checkCancel();
+      const cfg = getThrottleConfig();
+      const conc = resolveDecodeConcurrency(cfg);
+      const end = Math.min(totalTex, processed + conc);
+      const idxs = [];
+      for (let i = processed; i < end; i++) idxs.push(i);
+      await Promise.all(idxs.map(async (i) => {
+        const p = texPaths[i];
+        if (!tab.source.hasFile(p)) return;
+        const mime = p.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
+        const safeMax = resolveSafeMaxTex(cfg.maxTex);
+        const ck = archKey + '|' + p + '|' + safeMax;
+        let hit = getSessionTex(ck);
+        if (hit) {
+          cacheHits += 1;
+        } else {
+          const raw = await tab.source.readBlob(p, mime);
+          const dec = await downscaleIfNeeded(raw, safeMax, mime);
+          hit = dec;
+          setSessionTex(ck, dec, dec.blob.size || 0);
+        }
+        texBytes += Math.round(hit.w * hit.h * 4 * 1.33);
+        const url = URL.createObjectURL(hit.blob);
+        blobUrls.push(url);
+        urlLabelMap.set(url, baseName(p));
+        pathMap.set(normPath(p), url);
+        if (!baseMap.has(baseName(p))) baseMap.set(baseName(p), url);
+      }));
+      processed = end;
+      const cacheTag = cacheHits > 0 ? ' · ' + cacheHits + ' cached' : '';
+      tReport.report(42 + Math.round((processed / totalTex) * 26), '[' + tile.objName + '] [decode] Texture (' + processed + '/' + totalTex + ') · ' + baseName(texPaths[end - 1]) + cacheTag);
+      await yielder.maybeYield(cfg.yieldBudgetMs, cfg.texPause);
     }
-    report(42 + Math.round((end / totalTex) * 26), '[' + tile.objName + '] [decode] Textures decoded (' + end + '/' + totalTex + ')');
-    await yielder.maybeYield(cfg.yieldBudgetMs, cfg.texPause);
+    tReport.flush();
   }
 
   const manager = new THREE.LoadingManager();
@@ -2222,7 +2469,7 @@ async function loadSingleTileForTab(tab, tile, onSubProgress, isCancelled) {
       watchdog = createStageWatchdog(label, POST_MTL_STAGE_TIMEOUT_MS, (stalledStage, elapsedMs) => {
         const secs = Math.round(elapsedMs / 1000);
         tab.issues.push(makeIssue('warning', 'TILE_LOAD_ERROR', tile.objName, '子階段逾時警告 (>15s)', '階段「' + stalledStage + '」已執行超過 ' + secs + 's，可能仍在建立大型 Mesh 或被瀏覽器節流。', '可按「Cancel」立即中止並釋放貼圖記憶體。', '', tile.id));
-        report(pctHint, '[' + tile.objName + '] [warn] Slow (>15s): ' + stalledStage + ' · 可按 Cancel 中止');
+        report(pctHint, '[' + tile.objName + '] [warn] Slow (>15s) in ' + stalledStage + ' · 可按 Cancel 中止');
       });
     } else {
       watchdog.stage(label);
@@ -2230,6 +2477,7 @@ async function loadSingleTileForTab(tab, tile, onSubProgress, isCancelled) {
   };
   try {
     if (rawMtlText) {
+      armWatchdog('loadSingleTileForTab:parseMtl', 72);
       report(72, '[' + tile.objName + '] [parse] Parsing MTL materials');
       const resolveTexUrl = (url) => {
         if (!url || url.startsWith('blob:') || url.startsWith('data:')) return url;
@@ -2257,6 +2505,7 @@ async function loadSingleTileForTab(tab, tile, onSubProgress, isCancelled) {
         .join('\\n');
       try {
         mats = new MTLLoader(manager).parse(cleanedMtl, '');
+        armWatchdog('preloadMtlMaterialsBatched:init', 72);
         report(72, '[' + tile.objName + '] [upload] Preloading MTL textures for WebGL');
         await yieldForPaint();
         const preloadRes = await preloadMtlMaterialsBatched({
@@ -2268,6 +2517,7 @@ async function loadSingleTileForTab(tab, tile, onSubProgress, isCancelled) {
           report,
           isCancelled,
           totalTexHint: totalTex,
+          onStage: armWatchdog,
         });
         disposeMtlTextures = preloadRes && preloadRes.disposeTextures;
       } catch (mtlErr) {
@@ -2281,7 +2531,7 @@ async function loadSingleTileForTab(tab, tile, onSubProgress, isCancelled) {
 
     checkCancel();
     const objSizeMb = (rawObjText.length / (1024 * 1024)).toFixed(1);
-    armWatchdog('building meshes & BufferAttributes (' + objSizeMb + ' MB)', 79);
+    armWatchdog('loadSingleTileForTab:OBJLoader.parse (' + objSizeMb + ' MB)', 79);
     report(79, '[' + tile.objName + '] [mesh] Building meshes & BufferAttributes (' + objSizeMb + ' MB)');
     await waitPaintSafe(60);
     const objLoader = new OBJLoader(manager);
@@ -2297,7 +2547,7 @@ async function loadSingleTileForTab(tab, tile, onSubProgress, isCancelled) {
     const configuredMaterials = new Set();
     const meshList = [];
     model.traverse(m => { if (m.isMesh) meshList.push(m); });
-    armWatchdog('assigning materials & bounds (' + meshList.length + ' meshes)', 80);
+    armWatchdog('loadSingleTileForTab:configureMeshes (0/' + meshList.length + ')', 80);
     report(80, '[' + tile.objName + '] [mesh] Assigning materials & bounds (0/' + meshList.length + ')' + (texPolicy.lightweight ? ' · light-tex' : ''));
     await yieldForPaint();
     for (let mi = 0; mi < meshList.length; mi++) {
@@ -2328,18 +2578,18 @@ async function loadSingleTileForTab(tab, tile, onSubProgress, isCancelled) {
       }
       if ((mi + 1) % 32 === 0 && mi + 1 < meshList.length) {
         const pctNow = 80 + Math.round(((mi + 1) / meshList.length) * 15);
-        armWatchdog('assigning materials & bounds (' + (mi + 1) + '/' + meshList.length + ')', pctNow);
+        armWatchdog('loadSingleTileForTab:configureMeshes (' + (mi + 1) + '/' + meshList.length + ')', pctNow);
         report(pctNow, '[' + tile.objName + '] [mesh] Assigning materials & bounds (' + (mi + 1) + '/' + meshList.length + ')');
         await yielder.maybeYield(16, 0);
       }
     }
 
     checkCancel();
-    armWatchdog('finalizing / first frame render (' + meshList.length + ' meshes)', 96);
+    armWatchdog('loadSingleTileForTab:firstFrameRender (' + meshList.length + ' meshes)', 96);
     report(96, '[' + tile.objName + '] [upload] Finalizing / First frame render (' + meshList.length + ' meshes · ' + configuredTextures.size + ' tex)');
     await waitPaintSafe(60);
     checkCancel();
-    armWatchdog('finalizing tile hierarchy & HK1980 bounds', 98);
+    armWatchdog('loadSingleTileForTab:finalizeAndAlign', 98);
     report(98, '[' + tile.objName + '] [merge] Finalizing tile hierarchy & HK1980 bounds');
     await yieldForPaint();
 
@@ -2385,28 +2635,56 @@ function makeZipJsSource(entriesMap, entries, ctx) {
     if (isPermissionErr(err)) return makeStageErr('file-read', err, [label], ctx);
     return makeStageErr('unzip', err, [label], ctx);
   };
+  let chain = Promise.resolve();
+  const enqueue = (fn) => {
+    const run = chain.then(fn, fn);
+    chain = run.then(() => {}, () => {});
+    return run;
+  };
+  const blobCache = new Map();
+  let blobBytes = 0;
   return {
     kind: 'zip',
     entries,
     hasFile: p => entriesMap.has(p),
+    clearCache: () => { blobCache.clear(); blobBytes = 0; },
     readText: async p => {
       const entry = entriesMap.get(p);
       if (!entry) throw new Error('Entry not found in ZIP: ' + p);
-      try {
-        return await entry.getData(new TextWriter('utf-8'), { useWebWorkers: false });
-      } catch (err) {
-        throw wrapErr(err, 'zip.js getData(Text)');
-      }
+      return enqueue(async () => {
+        try {
+          return await entry.getData(new TextWriter('utf-8'), { useWebWorkers: false });
+        } catch (err) {
+          throw wrapErr(err, 'zip.js getData(Text)');
+        }
+      });
     },
     readBlob: async (p, mime) => {
+      const cached = blobCache.get(p);
+      if (cached) return cached;
       const entry = entriesMap.get(p);
       if (!entry) throw new Error('Entry not found in ZIP: ' + p);
-      try {
-        const raw = await entry.getData(new BlobWriter(mime), { useWebWorkers: false });
-        return raw.type ? raw : new Blob([raw], { type: mime });
-      } catch (err) {
-        throw wrapErr(err, 'zip.js getData(Blob)');
-      }
+      return enqueue(async () => {
+        const hitAgain = blobCache.get(p);
+        if (hitAgain) return hitAgain;
+        try {
+          const raw = await entry.getData(new BlobWriter(mime), { useWebWorkers: false });
+          const typed = raw.type ? raw : new Blob([raw], { type: mime });
+          if (typed.size <= MAX_CACHEABLE_BYTES) {
+            while (blobCache.size > 0 && (blobCache.size >= 24 || blobBytes + typed.size > 24 * 1024 * 1024)) {
+              const ok = blobCache.keys().next().value;
+              const ov = blobCache.get(ok);
+              if (ov) blobBytes = Math.max(0, blobBytes - (ov.size || 0));
+              blobCache.delete(ok);
+            }
+            blobCache.set(p, typed);
+            blobBytes += typed.size;
+          }
+          return typed;
+        } catch (err) {
+          throw wrapErr(err, 'zip.js getData(Blob)');
+        }
+      });
     },
     getStream: null,
   };
@@ -3130,6 +3408,7 @@ document.getElementById('keep-current-btn').onclick = () => {
 };
 document.getElementById('release-all-btn').onclick = () => {
   while (tabs.length) disposeTabResources(tabs.pop());
+  clearSessionTexCache();
   switchTab(createTab().id); saveSessionState();
 };
 document.getElementById('mode-select').onchange = (e) => {

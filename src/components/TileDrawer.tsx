@@ -180,7 +180,7 @@ export function TileDrawer({
     <aside
       aria-label="已排序 Tile 清單與錯誤記錄"
       data-testid="tile-drawer"
-      className="absolute top-3 left-3 right-3 sm:left-auto sm:w-[360px] sm:bottom-20 max-h-[calc(100%-7.5rem)] sm:max-h-none z-30 flex flex-col rounded-xl border border-white/15 bg-slate-900 shadow-2xl overflow-hidden"
+      className="absolute top-3 left-3 right-3 sm:left-auto sm:w-[360px] sm:bottom-24 max-h-[calc(100%-13.5rem)] sm:max-h-none z-30 flex flex-col rounded-xl border border-white/15 bg-slate-900 shadow-2xl overflow-hidden"
     >
       {/* Header */}
       <div className="px-3.5 pt-3 pb-2 border-b border-white/10 shrink-0 space-y-2.5">
@@ -353,7 +353,7 @@ export function TileDrawer({
                       type="button"
                       onClick={onCancelLoad}
                       data-testid="drawer-cancel-load-btn"
-                      className="text-[11px] text-slate-300 hover:text-white underline cursor-pointer"
+                      className="min-h-[32px] px-2.5 rounded border border-sky-400/35 bg-sky-900/40 hover:bg-sky-800/60 text-[11px] font-medium text-sky-100 cursor-pointer"
                     >
                       取消載入
                     </button>
@@ -364,7 +364,7 @@ export function TileDrawer({
           </div>
 
           {/* Scrollable Sorted Tile List */}
-          <div className="flex-1 overflow-y-auto divide-y divide-white/5" role="list" data-testid="tile-list">
+          <div className="flex-1 overflow-y-auto divide-y divide-white/5 pb-24 sm:pb-4" role="list" data-testid="tile-list">
             {tiles.map((tile, idx) => {
               const status = tileStatuses[tile.id] ?? 'unloaded';
               const isLoaded = status === 'loaded';

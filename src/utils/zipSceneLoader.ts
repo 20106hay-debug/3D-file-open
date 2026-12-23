@@ -91,14 +91,332 @@ export function createMonotonicProgressReporter(
   };
 }
 
+export const PROGRESS_THROTTLE_MS = 150;
+export const DEFAULT_MAX_RESIDENT_GPU_TABS = 2;
+export const MAX_CACHEABLE_ENTRY_BYTES = 6 * 1024 * 1024; // 6 MB per entry ceiling (skip giant OBJs)
+export const ZIP_ENTRY_CACHE_MAX_ITEMS = 24;
+export const ZIP_ENTRY_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+export const SESSION_TEX_CACHE_MAX_ITEMS = 180;
+export const SESSION_TEX_CACHE_MAX_BYTES = 96 * 1024 * 1024;
+
+export interface ThrottledProgressReporter {
+  report: (update: LoadProgressUpdate) => void;
+  flush: () => void;
+  reset: () => void;
+}
+
+/**
+ * Throttles high-frequency progress updates (default 150ms) to cut main-thread
+ * repaint overhead while flushing immediately on stage switches, warnings, or milestones.
+ */
+export function createThrottledProgressReporter(
+  onProgress: (update: LoadProgressUpdate) => void,
+  minIntervalMs = PROGRESS_THROTTLE_MS,
+): ThrottledProgressReporter {
+  let lastEmitAt = 0;
+  let lastStageTag = '';
+  let lastPercent = -1;
+  let pending: LoadProgressUpdate | null = null;
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const extractStageTag = (step: string): string => {
+    const match = step.match(/\[(read|decode|parse|upload|mesh|merge|ready|warn)\]/i);
+    return match ? match[1].toLowerCase() : '';
+  };
+
+  const clearTimer = () => {
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+  };
+
+  const emitNow = (upd: LoadProgressUpdate) => {
+    clearTimer();
+    pending = null;
+    lastEmitAt = Date.now();
+    lastStageTag = extractStageTag(upd.step);
+    lastPercent = upd.percent;
+    onProgress(upd);
+  };
+
+  return {
+    report(update: LoadProgressUpdate) {
+      const stageTag = extractStageTag(update.step);
+      const now = Date.now();
+      const isMilestone =
+        update.percent <= 0 ||
+        update.percent >= 100 ||
+        update.percent === 75 ||
+        update.percent === 78 ||
+        update.percent === 96 ||
+        update.percent === 99 ||
+        stageTag === 'warn' ||
+        (stageTag !== '' && stageTag !== lastStageTag) ||
+        lastEmitAt === 0 ||
+        update.step.includes('handoff ->') ||
+        update.step.includes('Finalizing / First frame render');
+
+      if (isMilestone || now - lastEmitAt >= minIntervalMs) {
+        if (update.percent === lastPercent && !isMilestone && now - lastEmitAt < minIntervalMs * 2) {
+          pending = update;
+          return;
+        }
+        emitNow(update);
+        return;
+      }
+
+      pending = update;
+      if (flushTimer === null) {
+        const waitMs = Math.max(16, minIntervalMs - (now - lastEmitAt));
+        flushTimer = setTimeout(() => {
+          flushTimer = null;
+          if (pending) emitNow(pending);
+        }, waitMs);
+      }
+    },
+    flush() {
+      if (pending) {
+        emitNow(pending);
+      } else {
+        clearTimer();
+      }
+    },
+    reset() {
+      clearTimer();
+      pending = null;
+      lastEmitAt = 0;
+      lastStageTag = '';
+      lastPercent = -1;
+    },
+  };
+}
+
+/**
+ * Bounded LRU cache by both item count and estimated byte weight.
+ * Used for short-lived ZIP64 entry reuse and session-scoped decoded textures.
+ */
+export class BoundedLruCache<T> {
+  private map = new Map<string, { value: T; sizeBytes: number }>();
+  private totalBytes = 0;
+  private hits = 0;
+  private misses = 0;
+
+  constructor(
+    private readonly maxItems: number,
+    private readonly maxBytes: number,
+  ) {}
+
+  get(key: string): T | undefined {
+    const hit = this.map.get(key);
+    if (!hit) {
+      this.misses += 1;
+      return undefined;
+    }
+    this.hits += 1;
+    // Refresh recency
+    this.map.delete(key);
+    this.map.set(key, hit);
+    return hit.value;
+  }
+
+  set(key: string, value: T, sizeBytes: number): boolean {
+    const safeSize = Math.max(0, Number.isFinite(sizeBytes) ? sizeBytes : 0);
+    if (safeSize > this.maxBytes || this.maxItems <= 0) {
+      return false;
+    }
+    const existing = this.map.get(key);
+    if (existing) {
+      this.totalBytes = Math.max(0, this.totalBytes - existing.sizeBytes);
+      this.map.delete(key);
+    }
+    while (
+      this.map.size > 0 &&
+      (this.map.size >= this.maxItems || this.totalBytes + safeSize > this.maxBytes)
+    ) {
+      const oldestKey = this.map.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.map.get(oldestKey);
+      if (oldest) {
+        this.totalBytes = Math.max(0, this.totalBytes - oldest.sizeBytes);
+      }
+      this.map.delete(oldestKey);
+    }
+    this.map.set(key, { value, sizeBytes: safeSize });
+    this.totalBytes += safeSize;
+    return true;
+  }
+
+  clear(): void {
+    this.map.clear();
+    this.totalBytes = 0;
+  }
+
+  getStats(): { items: number; totalBytes: number; hits: number; misses: number } {
+    return {
+      items: this.map.size,
+      totalBytes: this.totalBytes,
+      hits: this.hits,
+      misses: this.misses,
+    };
+  }
+}
+
+export interface DecodedTextureCacheEntry {
+  blob: Blob;
+  width: number;
+  height: number;
+}
+
+const sessionTextureCache = new BoundedLruCache<DecodedTextureCacheEntry>(
+  SESSION_TEX_CACHE_MAX_ITEMS,
+  SESSION_TEX_CACHE_MAX_BYTES,
+);
+
+export function getSessionTextureCache(): BoundedLruCache<DecodedTextureCacheEntry> {
+  return sessionTextureCache;
+}
+
+export function clearSessionTextureCache(): void {
+  sessionTextureCache.clear();
+}
+
+export function getSessionTextureCacheStats(): {
+  items: number;
+  totalBytes: number;
+  hits: number;
+  misses: number;
+} {
+  return sessionTextureCache.getStats();
+}
+
+/**
+ * Controlled small-batch decode concurrency tuned to device memory & mode.
+ * Never allows unbounded Promise.all bursts across 100+ textures.
+ */
+export function resolveDecodeConcurrency(
+  cfg: Pick<ThrottleConfig, 'mode'>,
+  deviceMemoryGb?: number,
+): number {
+  if (cfg.mode === 'power-save') return 1;
+  const mem = typeof deviceMemoryGb === 'number' && Number.isFinite(deviceMemoryGb) ? deviceMemoryGb : null;
+  if (cfg.mode === 'balanced') {
+    return mem !== null && mem <= 3 ? 1 : 2;
+  }
+  // turbo
+  if (mem !== null && mem <= 3) return 1;
+  if (mem !== null && mem >= 6) return 3;
+  return 2;
+}
+
+export interface ResidentTabCandidate {
+  tabId: string;
+  lastActiveAt: number;
+  loadedTileCount: number;
+}
+
+/**
+ * Returns oldest inactive tab IDs to evict when GPU-resident tabs exceed maxResident.
+ * Never evicts the currently active tab.
+ */
+export function computeTabsToEvictForGpuLimit(
+  candidates: ReadonlyArray<ResidentTabCandidate>,
+  activeTabId: string,
+  maxResident = DEFAULT_MAX_RESIDENT_GPU_TABS,
+): string[] {
+  const safeMax = Math.max(1, Math.floor(maxResident));
+  const resident = candidates.filter((c) => c.loadedTileCount > 0);
+  if (resident.length <= safeMax) return [];
+
+  const evictable = resident
+    .filter((c) => c.tabId !== activeTabId)
+    .sort((a, b) => a.lastActiveAt - b.lastActiveAt);
+
+  const needEvict = resident.length - safeMax;
+  return evictable.slice(0, Math.max(0, needEvict)).map((c) => c.tabId);
+}
+
 function yieldForPaint(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 export const MTL_TEXTURE_TIMEOUT_MS = 8000;
+export const MATERIAL_ASSIGN_TIMEOUT_MS = 3000;
 export const POST_MTL_STAGE_TIMEOUT_MS = 15000;
 export const SAFE_MAX_TEXTURE_PX = 2048;
 export const HEAVY_TILE_TEXTURE_THRESHOLD = 100;
+
+/**
+ * Executes a single material creation call inside try/catch with a hard timeout
+ * so a hanging or throwing material (e.g. material_112) can never deadlock loading.
+ */
+export function runMaterialCreateWithTimeout<T>(
+  fn: () => T | Promise<T>,
+  timeoutMs: number,
+  matName: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('Loading cancelled', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let onAbort: (() => void) | null = null;
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+        onAbort = null;
+      }
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(`Material create timeout after ${timeoutMs}ms in createMaterial(${matName})`));
+    }, timeoutMs);
+
+    if (signal) {
+      onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new DOMException('Loading cancelled', 'AbortError'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    try {
+      const result = fn();
+      if (result && typeof (result as PromiseLike<T>).then === 'function') {
+        Promise.resolve(result).then(
+          (val) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve(val);
+          },
+          (err) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(err);
+          },
+        );
+      } else {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(result as T);
+      }
+    } catch (syncErr) {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(syncErr);
+    }
+  });
+}
 
 /**
  * Guarantee a real paint opportunity (rAF) with a strict setTimeout fallback so
@@ -485,9 +803,12 @@ export interface MtlPreloadOptions {
   tileIssues: TileDiagnosticIssue[];
   signal?: AbortSignal;
   timeoutMs?: number;
+  materialTimeoutMs?: number;
   maxTexturePx?: number;
   maxAnisotropy?: number;
   totalTextureCountHint?: number;
+  onStage?: (fnName: string, pctHint: number) => void;
+  createMaterialFn?: (matName: string) => THREE.Material | Promise<THREE.Material>;
   loadTextureFn?: (
     url: string,
     maxSize: number,
@@ -503,7 +824,8 @@ export interface MtlPreloadOptions {
  * - Enforces <= 2048px downsample ceiling before building THREE.Texture.
  * - Applies lightweight texture filtering (no mipmap generation / aniso 1) for 100+ textures or power-save.
  * - Deduplicates identical materials via canonical signature to cut WebGL program/uniform switches.
- * - Creates materials in batches of 8-12 with yields so Cancel stays responsive.
+ * - Wraps every material creation in try/catch + per-material timeout (default 3s) with shared Lambert fallback.
+ * - Guarantees a handoff progress event after the last material finishes so UI moves past 74%.
  * - Times out individual slow/hung textures (default 8s) and skips them cleanly.
  */
 export async function preloadMtlMaterialsBatched(opts: MtlPreloadOptions): Promise<{
@@ -512,6 +834,8 @@ export async function preloadMtlMaterialsBatched(opts: MtlPreloadOptions): Promi
   totalUnique: number;
   createdMaterialCount: number;
   reusedMaterialCount: number;
+  fallbackMaterialCount: number;
+  stalledMaterials: string[];
   lightweightTextures: boolean;
   disposeTextures: () => void;
 }> {
@@ -526,9 +850,12 @@ export async function preloadMtlMaterialsBatched(opts: MtlPreloadOptions): Promi
     tileIssues,
     signal,
     timeoutMs = MTL_TEXTURE_TIMEOUT_MS,
+    materialTimeoutMs = MATERIAL_ASSIGN_TIMEOUT_MS,
     maxTexturePx,
     maxAnisotropy = 1,
     totalTextureCountHint = 0,
+    onStage,
+    createMaterialFn,
     loadTextureFn = loadTextureWithTimeoutAndCap,
   } = opts;
 
@@ -577,6 +904,7 @@ export async function preloadMtlMaterialsBatched(opts: MtlPreloadOptions): Promi
   let nextIdx = 0;
 
   let fallbackTex: THREE.Texture | null = null;
+  let sharedFallbackMat: THREE.MeshLambertMaterial | null = null;
   let texturesDisposed = false;
   const disposeTextures = () => {
     if (texturesDisposed) return;
@@ -596,6 +924,14 @@ export async function preloadMtlMaterialsBatched(opts: MtlPreloadOptions): Promi
         // Ignore dispose error
       }
       fallbackTex = null;
+    }
+    if (sharedFallbackMat) {
+      try {
+        sharedFallbackMat.dispose();
+      } catch {
+        // Ignore dispose error
+      }
+      sharedFallbackMat = null;
     }
   };
 
@@ -679,6 +1015,8 @@ export async function preloadMtlMaterialsBatched(opts: MtlPreloadOptions): Promi
 
   let createdMaterialCount = 0;
   let reusedMaterialCount = 0;
+  let fallbackMaterialCount = 0;
+  const stalledMaterials: string[] = [];
   const texPolicy = resolveLightweightTexturePolicy({
     textureCount: Math.max(totalUnique, totalTextureCountHint),
     mode: getThrottle().mode,
@@ -735,11 +1073,26 @@ export async function preloadMtlMaterialsBatched(opts: MtlPreloadOptions): Promi
     }
 
     const sharedBySignature = new Map<string, THREE.Material>();
-    const matsCache = (materials as unknown as { materials: Record<string, THREE.Material> }).materials;
+    const matsRecordHolder = materials as unknown as { materials?: Record<string, THREE.Material> };
+    if (!matsRecordHolder.materials) {
+      matsRecordHolder.materials = {};
+    }
+    const matsCache = matsRecordHolder.materials;
+    const getFallbackLambert = (): THREE.MeshLambertMaterial => {
+      if (!sharedFallbackMat) {
+        sharedFallbackMat = new THREE.MeshLambertMaterial({
+          name: 'csdi_fallback_lambert',
+          color: 0xd1d5db,
+          side: THREE.DoubleSide,
+        });
+      }
+      return sharedFallbackMat;
+    };
 
-    // Pre-build cached/deduplicated materials in chunks of 8-12 with explicit progress & yield
+    // Pre-build cached/deduplicated materials in chunks of 8-12 with per-material try/catch + 3s timeout
     const totalMats = matNames.length;
     if (totalMats > 0) {
+      onStage?.(`preloadMtlMaterialsBatched:assignMaterials(0/${totalMats})`, 77);
       onProgress?.({
         percent: 77,
         step: `[${tileName}] [upload] Assigning materials (0/${totalMats})${texPolicy.lightweight ? ' · light-tex' : ''}`,
@@ -757,23 +1110,77 @@ export async function preloadMtlMaterialsBatched(opts: MtlPreloadOptions): Promi
         matsCache[matName] = existing;
         reusedMaterialCount += 1;
       } else {
-        const created = materials.create(matName);
-        if (created) {
-          sharedBySignature.set(sig, created);
-          createdMaterialCount += 1;
+        onStage?.(`preloadMtlMaterialsBatched:createMaterial(${matName})`, 77);
+        try {
+          const created = await runMaterialCreateWithTimeout(
+            () => (createMaterialFn ? createMaterialFn(matName) : materials.create(matName)),
+            materialTimeoutMs,
+            matName,
+            signal,
+          );
+          checkAborted();
+          if (created) {
+            matsCache[matName] = created;
+            sharedBySignature.set(sig, created);
+            createdMaterialCount += 1;
+          } else {
+            throw new Error(`createMaterial(${matName}) returned empty material`);
+          }
+        } catch (matErr) {
+          if ((matErr as Error)?.name === 'AbortError' || signal?.aborted) {
+            throw new DOMException('Loading cancelled', 'AbortError');
+          }
+          fallbackMaterialCount += 1;
+          stalledMaterials.push(matName);
+          matsCache[matName] = getFallbackLambert();
+          const detail = matErr instanceof Error ? matErr.message : String(matErr);
+          const timedOut = isTimeoutError(matErr);
+          try {
+            console.warn(
+              `[CSDI-3D] Material fallback in preloadMtlMaterialsBatched:createMaterial(${matName}): ${detail}`,
+            );
+          } catch {
+            // Ignore console errors
+          }
+          tileIssues.push(
+            createDiagnosticIssue({
+              severity: 'warning',
+              code: 'TILE_LOAD_ERROR',
+              tileId,
+              tileName,
+              title: timedOut ? '材質建構逾時（已改用備援材質）' : '材質掛載失敗（已改用備援材質）',
+              reason: timedOut
+                ? `材質「${matName}」於 preloadMtlMaterialsBatched:createMaterial 超過 ${Math.round(materialTimeoutMs / 1000)}s 未回應，已切換至共用 Lambert 備援材質以免卡死。`
+                : `材質「${matName}」於 preloadMtlMaterialsBatched:createMaterial 發生例外，已切換至共用 Lambert 備援材質繼續載入。`,
+              suggestion: '若出現大量備援材質，建議切換至「Power Save」或檢查對應 .mtl 項目格式。',
+              detail,
+            }),
+          );
         }
       }
 
       const batchSize = resolveMaterialAssignBatchSize(getThrottle());
       if ((i + 1) % batchSize === 0 || i + 1 === totalMats) {
         const reusedTag = reusedMaterialCount > 0 ? ` · ${reusedMaterialCount} shared` : '';
+        const fallbackTag = fallbackMaterialCount > 0 ? ` · ${fallbackMaterialCount} fallback` : '';
         onProgress?.({
           percent: 77,
-          step: `[${tileName}] [upload] Assigning materials (${i + 1}/${totalMats}) · ${matName}${reusedTag}`,
+          step: `[${tileName}] [upload] Assigning materials (${i + 1}/${totalMats}) · ${matName}${reusedTag}${fallbackTag}`,
         });
         await yieldForPaint();
       }
     }
+
+    // Guaranteed post-material handoff so UI always advances past 74% into preprocess/mesh build
+    checkAborted();
+    onStage?.('preloadMtlMaterialsBatched:handoff', 78);
+    const finalReusedTag = reusedMaterialCount > 0 ? ` · ${reusedMaterialCount} shared` : '';
+    const finalFallbackTag = fallbackMaterialCount > 0 ? ` · ${fallbackMaterialCount} fallback` : '';
+    onProgress?.({
+      percent: 78,
+      step: `[${tileName}] [upload] Materials ready (${totalMats}/${totalMats}${finalReusedTag}${finalFallbackTag}) · handoff -> preprocessObjText`,
+    });
+    await waitPaintSafe(40);
   } catch (err) {
     disposeTextures();
     throw err;
@@ -785,6 +1192,8 @@ export async function preloadMtlMaterialsBatched(opts: MtlPreloadOptions): Promi
     totalUnique,
     createdMaterialCount,
     reusedMaterialCount,
+    fallbackMaterialCount,
+    stalledMaterials,
     lightweightTextures: texPolicy.lightweight,
     disposeTextures,
   };
@@ -815,6 +1224,7 @@ export interface LoadedModelBundle {
   rootGroup: THREE.Group;
   modelObject: THREE.Object3D;
   source: ArchiveDataSource;
+  archiveKey: string;
   zip: JSZip | null;
   zipReader: ZipReader<unknown> | null;
   zipEngine: ZipEngineKind;
@@ -866,41 +1276,248 @@ function getZipEntryUncompressedSize(entry: JSZip.JSZipObject): number {
   return 0;
 }
 
+/**
+ * Fast header-only image dimension parser (PNG, JPEG, WebP, GIF) reading at most 64KB.
+ * Avoids decoding full pixel buffers just to check whether downscaling is needed.
+ */
+export async function readImageHeaderDimensions(
+  blob: Blob,
+): Promise<{ width: number; height: number } | null> {
+  try {
+    const slice = blob.slice(0, 65536);
+    const buf = new Uint8Array(await slice.arrayBuffer());
+    const len = buf.length;
+    if (len < 10) return null;
+
+    // PNG: 8-byte signature + IHDR chunk (width @ 16, height @ 20 uint32 BE)
+    if (
+      len >= 24 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a
+    ) {
+      const width =
+        ((buf[16] << 24) | (buf[17] << 16) | (buf[18] << 8) | buf[19]) >>> 0;
+      const height =
+        ((buf[20] << 24) | (buf[21] << 16) | (buf[22] << 8) | buf[23]) >>> 0;
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+
+    // GIF: GIF87a / GIF89a (width @ 6, height @ 8 uint16 LE)
+    if (
+      len >= 10 &&
+      buf[0] === 0x47 &&
+      buf[1] === 0x49 &&
+      buf[2] === 0x46 &&
+      buf[3] === 0x38
+    ) {
+      const width = buf[6] | (buf[7] << 8);
+      const height = buf[8] | (buf[9] << 8);
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+
+    // WebP: RIFF....WEBP (VP8X / VP8 / VP8L)
+    if (
+      len >= 30 &&
+      buf[0] === 0x52 &&
+      buf[1] === 0x49 &&
+      buf[2] === 0x46 &&
+      buf[3] === 0x46 &&
+      buf[8] === 0x57 &&
+      buf[9] === 0x45 &&
+      buf[10] === 0x42 &&
+      buf[11] === 0x50
+    ) {
+      const chunk =
+        String.fromCharCode(buf[12], buf[13], buf[14], buf[15]);
+      if (chunk === 'VP8X' && len >= 30) {
+        const width = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+        const height = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+        return width > 0 && height > 0 ? { width, height } : null;
+      }
+      if (
+        chunk === 'VP8 ' &&
+        len >= 30 &&
+        buf[23] === 0x9d &&
+        buf[24] === 0x01 &&
+        buf[25] === 0x2a
+      ) {
+        const width = (buf[26] | (buf[27] << 8)) & 0x3fff;
+        const height = (buf[28] | (buf[29] << 8)) & 0x3fff;
+        return width > 0 && height > 0 ? { width, height } : null;
+      }
+      if (chunk === 'VP8L' && len >= 25 && buf[20] === 0x2f) {
+        const b1 = buf[21];
+        const b2 = buf[22];
+        const b3 = buf[23];
+        const b4 = buf[24];
+        const width = 1 + (((b2 & 0x3f) << 8) | b1);
+        const height = 1 + (((b4 & 0x0f) << 10) | (b3 << 2) | ((b2 & 0xc0) >> 6));
+        return width > 0 && height > 0 ? { width, height } : null;
+      }
+    }
+
+    // JPEG: SOI (FF D8), scan markers until SOF0..SOF15 (excluding DHT/JPG/DAC)
+    if (buf[0] === 0xff && buf[1] === 0xd8) {
+      let i = 2;
+      while (i + 9 < len) {
+        if (buf[i] !== 0xff) {
+          i += 1;
+          continue;
+        }
+        while (i < len && buf[i] === 0xff) i += 1;
+        if (i >= len) return null;
+        const marker = buf[i];
+        i += 1;
+        if (marker === 0xd9 || marker === 0xda) return null; // EOI / SOS
+        if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue; // standalone
+        if (i + 2 > len) return null;
+        const segLen = (buf[i] << 8) | buf[i + 1];
+        if (segLen < 2 || i + segLen > len) return null;
+        if (
+          marker >= 0xc0 &&
+          marker <= 0xcf &&
+          marker !== 0xc4 &&
+          marker !== 0xc8 &&
+          marker !== 0xcc
+        ) {
+          if (segLen < 7 || i + 7 > len) return null;
+          const height = (buf[i + 3] << 8) | buf[i + 4];
+          const width = (buf[i + 5] << 8) | buf[i + 6];
+          return width > 0 && height > 0 ? { width, height } : null;
+        }
+        i += segLen;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function hasAlphaChannelFast(sourceCanvas: HTMLCanvasElement): boolean {
+  try {
+    const probe = document.createElement('canvas');
+    probe.width = 32;
+    probe.height = 32;
+    const pctx = probe.getContext('2d', { willReadFrequently: true });
+    if (!pctx) return true;
+    pctx.drawImage(sourceCanvas, 0, 0, 32, 32);
+    const data = pctx.getImageData(0, 0, 32, 32).data;
+    probe.width = 0;
+    probe.height = 0;
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] < 250) return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 async function maybeDownscaleBlob(
   blob: Blob,
   maxSize: number,
   mimeType: string,
 ): Promise<{ blob: Blob; width: number; height: number }> {
   const safeMax = resolveSafeTextureMaxSize(maxSize);
+
+  // Fast path: inspect header bytes first so in-limit textures skip full pixel decode entirely
+  const headerDims = await readImageHeaderDimensions(blob);
+  if (headerDims) {
+    const fastPlan = computeDownscaledDimensions(headerDims.width, headerDims.height, safeMax);
+    if (!fastPlan.scaled) {
+      return { blob, width: headerDims.width, height: headerDims.height };
+    }
+    if (typeof createImageBitmap !== 'function') {
+      return { blob, width: headerDims.width, height: headerDims.height };
+    }
+
+    // Single-pass decode + resize (avoids double full-image decode)
+    let drawSource: ImageBitmap | null = null;
+    try {
+      drawSource = await createImageBitmap(blob, {
+        resizeWidth: fastPlan.width,
+        resizeHeight: fastPlan.height,
+        resizeQuality: 'medium',
+        colorSpaceConversion: 'none',
+        premultiplyAlpha: 'none',
+      });
+    } catch {
+      try {
+        drawSource = await createImageBitmap(blob);
+      } catch {
+        drawSource = null;
+      }
+    }
+    if (!drawSource) {
+      return { blob, width: headerDims.width, height: headerDims.height };
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = fastPlan.width;
+    canvas.height = fastPlan.height;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'medium';
+      ctx.drawImage(drawSource, 0, 0, fastPlan.width, fastPlan.height);
+    }
+    drawSource.close();
+
+    const encodeType =
+      mimeType === 'image/png' && hasAlphaChannelFast(canvas) ? 'image/png' : 'image/jpeg';
+    const resizedBlob = await new Promise<Blob>((resolve) => {
+      canvas.toBlob((out) => resolve(out || blob), encodeType, 0.86);
+    });
+    canvas.width = 0;
+    canvas.height = 0;
+    return { blob: resizedBlob, width: fastPlan.width, height: fastPlan.height };
+  }
+
+  // Fallback path (uncommon format or header beyond 64KB): decode AT MOST ONCE
   if (typeof createImageBitmap !== 'function') {
     return { blob, width: 512, height: 512 };
   }
 
-  const bitmap = await createImageBitmap(blob);
+  let bitmap: ImageBitmap;
+  try {
+    bitmap = await createImageBitmap(blob, {
+      colorSpaceConversion: 'none',
+      premultiplyAlpha: 'none',
+    });
+  } catch {
+    bitmap = await createImageBitmap(blob);
+  }
   const origW = bitmap.width;
   const origH = bitmap.height;
-
   const dims = computeDownscaledDimensions(origW, origH, safeMax);
   if (!dims.scaled) {
     bitmap.close();
     return { blob, width: origW, height: origH };
   }
 
+  // Reuse already-decoded bitmap directly instead of decoding the blob a second time
   const canvas = document.createElement('canvas');
   canvas.width = dims.width;
   canvas.height = dims.height;
   const ctx = canvas.getContext('2d');
   if (ctx) {
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'medium';
     ctx.drawImage(bitmap, 0, 0, dims.width, dims.height);
   }
   bitmap.close();
 
+  const encodeType =
+    mimeType === 'image/png' && hasAlphaChannelFast(canvas) ? 'image/png' : 'image/jpeg';
   const resizedBlob = await new Promise<Blob>((resolve) => {
-    canvas.toBlob(
-      (out) => resolve(out || blob),
-      mimeType === 'image/png' ? 'image/png' : 'image/jpeg',
-      0.88,
-    );
+    canvas.toBlob((out) => resolve(out || blob), encodeType, 0.86);
   });
   // Release backing store immediately on mobile WebKit/Chromium
   canvas.width = 0;
@@ -1045,11 +1662,27 @@ export function disposeLoadedTile(bundle: LoadedModelBundle, tileId: string): bo
   return true;
 }
 
+/**
+ * Evicts all GPU Geometry / Material / Texture / Blob URLs from a bundle and clears
+ * its temporary ZIP entry cache while keeping lightweight tile metadata intact
+ * so the tab can reload on demand when reactivated.
+ */
+export function evictBundleGpuResources(bundle: LoadedModelBundle | null | undefined): number {
+  if (!bundle) return 0;
+  let evicted = 0;
+  for (const tileId of Array.from(bundle.loadedTiles.keys())) {
+    if (disposeLoadedTile(bundle, tileId)) {
+      evicted += 1;
+    }
+  }
+  const extSource = bundle.source as ExtendedArchiveSource;
+  extSource.clearCache?.();
+  return evicted;
+}
+
 export function disposeModelBundle(bundle: LoadedModelBundle | null | undefined): void {
   if (!bundle) return;
-  for (const tileId of Array.from(bundle.loadedTiles.keys())) {
-    disposeLoadedTile(bundle, tileId);
-  }
+  evictBundleGpuResources(bundle);
   if (bundle.zipReader) {
     bundle.zipReader.close().catch(() => {});
     bundle.zipReader = null;
@@ -1235,6 +1868,7 @@ export async function readLocalFileBytesWithFallback(
 
 type ExtendedArchiveSource = ArchiveDataSource & {
   getStream?: (path: string) => ReadableStream<Uint8Array> | null;
+  clearCache?: () => void;
 };
 
 function wrapZipEntryReadError(
@@ -1253,34 +1887,68 @@ function wrapZipEntryReadError(
   return err instanceof Error ? err : new Error(msg);
 }
 
-function createZipJsArchiveSource(
+/**
+ * Wraps a @zip.js/zip.js entry map with:
+ * - A serialized single-concurrency read queue (prevents overlapping seeks on large ZIP64 blobs).
+ * - A bounded short-lived LRU entry cache (skips >6 MB OBJs so temp buffers free immediately).
+ */
+export function createZipJsArchiveSource(
   entriesMap: Map<string, FileEntry>,
   entries: ArchiveEntryMeta[],
   archiveCtx: RuntimeArchiveContext,
 ): ExtendedArchiveSource {
+  const readQueue = new ZipConcurrencyQueue();
+  const textCache = new BoundedLruCache<string>(12, 8 * 1024 * 1024);
+  const blobCache = new BoundedLruCache<Blob>(ZIP_ENTRY_CACHE_MAX_ITEMS, ZIP_ENTRY_CACHE_MAX_BYTES);
+
   return {
     kind: 'zip',
     entries,
     hasFile: (path) => entriesMap.has(path),
+    clearCache: () => {
+      textCache.clear();
+      blobCache.clear();
+    },
     readText: async (path) => {
+      const cached = textCache.get(path);
+      if (cached !== undefined) return cached;
       const entry = entriesMap.get(path);
       if (!entry) throw new Error(`Entry not found in ZIP: ${path}`);
-      try {
-        return await entry.getData(new TextWriter());
-      } catch (err) {
-        throw wrapZipEntryReadError(err, 'zip.js entry.getData(TextWriter)', archiveCtx);
-      }
+      return readQueue.enqueue(async () => {
+        const cachedAgain = textCache.get(path);
+        if (cachedAgain !== undefined) return cachedAgain;
+        try {
+          const text = await entry.getData(new TextWriter());
+          // Only cache small/medium text entries (.mtl / small .obj) so giant OBJs release RAM immediately
+          if (text.length <= MAX_CACHEABLE_ENTRY_BYTES) {
+            textCache.set(path, text, text.length * 2);
+          }
+          return text;
+        } catch (err) {
+          throw wrapZipEntryReadError(err, 'zip.js entry.getData(TextWriter)', archiveCtx);
+        }
+      });
     },
     readBlob: async (path, fallbackMime) => {
+      const cached = blobCache.get(path);
+      if (cached) return cached;
       const entry = entriesMap.get(path);
       if (!entry) throw new Error(`Entry not found in ZIP: ${path}`);
       const mime = fallbackMime || mimeTypeForPath(path);
-      try {
-        const blob = await entry.getData(new BlobWriter(mime));
-        return blob.type ? blob : new Blob([blob], { type: mime });
-      } catch (err) {
-        throw wrapZipEntryReadError(err, 'zip.js entry.getData(BlobWriter)', archiveCtx);
-      }
+      return readQueue.enqueue(async () => {
+        const cachedAgain = blobCache.get(path);
+        if (cachedAgain) return cachedAgain;
+        try {
+          const rawBlob = await entry.getData(new BlobWriter(mime));
+          const typed = rawBlob.type ? rawBlob : new Blob([rawBlob], { type: mime });
+          if (typed.size <= MAX_CACHEABLE_ENTRY_BYTES) {
+            blobCache.set(path, typed, typed.size);
+          }
+          return typed;
+        } catch (err) {
+          throw wrapZipEntryReadError(err, 'zip.js entry.getData(BlobWriter)', archiveCtx);
+        }
+      });
     },
   };
 }
@@ -1429,6 +2097,7 @@ async function buildBundleFromSource(
     rootGroup,
     modelObject,
     source,
+    archiveKey: `${meta.zipEngine}:${archiveName}:${meta.archiveBytes}`,
     zip,
     zipReader: meta.zipReader ?? null,
     zipEngine: meta.zipEngine,
@@ -1798,70 +2467,121 @@ export async function loadTileIntoBundle(
     const totalTex = texPaths.length;
 
     if (totalTex > 0) {
+      const deviceMemGb =
+        typeof navigator !== 'undefined' && 'deviceMemory' in navigator
+          ? Number((navigator as Navigator & { deviceMemory?: number }).deviceMemory) || undefined
+          : undefined;
+      const throttledDecodeProgress = onProgress
+        ? createThrottledProgressReporter(onProgress, PROGRESS_THROTTLE_MS)
+        : null;
       let processed = 0;
-      while (processed < totalTex) {
-        checkAborted();
-        const cfg = getThrottle();
-        const batchEnd = Math.min(totalTex, processed + cfg.textureBatchSize);
-        for (let i = processed; i < batchEnd; i++) {
-          const texPath = texPaths[i];
-          const texName = getBaseName(texPath);
-          onProgress?.({
-            percent: 42 + Math.round((i / totalTex) * 26),
-            step: `[${tile.objName}] [decode] Texture (${i + 1}/${totalTex}) · ${texName}`,
-          });
-          if (!bundle.source.hasFile(texPath)) {
-            tileIssues.push(
-              createDiagnosticIssue({
-                severity: 'warning',
-                code: 'MISSING_TEXTURE',
-                tileId: tile.id,
-                tileName: tile.objName,
-                title: '找不到貼圖檔案',
-                reason: `${bundle.source.kind === 'folder' ? '資料夾' : 'ZIP'} 內無法讀取貼圖「${texPath}」。`,
-                suggestion: '請確認檔案完整且沒有遺失該貼圖檔。',
-              }),
-            );
-            continue;
-          }
-          try {
-            const mime = mimeTypeForPath(texPath);
-            const typedBlob = await bundle.source.readBlob(texPath, mime);
-            const { blob: finalBlob, width, height } = await maybeDownscaleBlob(
-              typedBlob,
-              cfg.maxTextureSize,
-              mime,
-            );
-            textureDims.push({ width, height });
-            const blobUrl = URL.createObjectURL(finalBlob);
-            registry.register(texPath, blobUrl);
-            urlLabelMap.set(blobUrl, texName);
-          } catch (texErr) {
-            if ((texErr as Error)?.name === 'AbortError') throw texErr;
-            if (bundle.source.kind === 'folder' && isFilePermissionError(texErr)) {
-              throw texErr;
+      let cacheHits = 0;
+      const texDimsByIdx: Array<TextureDimension | null> = new Array(totalTex).fill(null);
+      const texUrlsByIdx: Array<{ path: string; url: string; name: string } | null> = new Array(totalTex).fill(null);
+
+      try {
+        while (processed < totalTex) {
+          checkAborted();
+          const cfg = getThrottle();
+          const concurrency = resolveDecodeConcurrency(cfg, deviceMemGb);
+          const batchEnd = Math.min(totalTex, processed + concurrency);
+          const indices: number[] = [];
+          for (let i = processed; i < batchEnd; i++) indices.push(i);
+
+          await Promise.all(
+            indices.map(async (idx) => {
+              checkAborted();
+              const texPath = texPaths[idx];
+              const texName = getBaseName(texPath);
+              if (!bundle.source.hasFile(texPath)) {
+                tileIssues.push(
+                  createDiagnosticIssue({
+                    severity: 'warning',
+                    code: 'MISSING_TEXTURE',
+                    tileId: tile.id,
+                    tileName: tile.objName,
+                    title: '找不到貼圖檔案',
+                    reason: `${bundle.source.kind === 'folder' ? '資料夾' : 'ZIP'} 內無法讀取貼圖「${texPath}」。`,
+                    suggestion: '請確認檔案完整且沒有遺失該貼圖檔。',
+                  }),
+                );
+                return;
+              }
+              try {
+                const mime = mimeTypeForPath(texPath);
+                const safeMax = resolveSafeTextureMaxSize(cfg.maxTextureSize);
+                const cacheKey = `${bundle.archiveKey}|${texPath}|${safeMax}`;
+                let cached = sessionTextureCache.get(cacheKey);
+                if (cached) {
+                  cacheHits += 1;
+                } else {
+                  const typedBlob = await bundle.source.readBlob(texPath, mime);
+                  const decoded = await maybeDownscaleBlob(typedBlob, safeMax, mime);
+                  cached = decoded;
+                  if (decoded.blob.size <= MAX_CACHEABLE_ENTRY_BYTES) {
+                    sessionTextureCache.set(cacheKey, decoded, decoded.blob.size);
+                  }
+                }
+                checkAborted();
+                texDimsByIdx[idx] = { width: cached.width, height: cached.height };
+                const blobUrl = URL.createObjectURL(cached.blob);
+                texUrlsByIdx[idx] = { path: texPath, url: blobUrl, name: texName };
+              } catch (texErr) {
+                if ((texErr as Error)?.name === 'AbortError') throw texErr;
+                if (bundle.source.kind === 'folder' && isFilePermissionError(texErr)) {
+                  throw texErr;
+                }
+                const detail = texErr instanceof Error ? texErr.message : String(texErr);
+                tileIssues.push(
+                  createDiagnosticIssue({
+                    severity: 'warning',
+                    code: 'MISSING_TEXTURE',
+                    tileId: tile.id,
+                    tileName: tile.objName,
+                    title: '貼圖解碼失敗',
+                    reason: `無法解碼貼圖「${texPath}」，該表面將以純色顯示。`,
+                    suggestion: '請確認影像格式為標準 JPG／PNG 且未損毀，或切換至「Power Save」降低貼圖負載。',
+                    detail,
+                  }),
+                );
+              }
+            }),
+          );
+
+          // Register decoded Blob URLs in deterministic order
+          for (const idx of indices) {
+            const dim = texDimsByIdx[idx];
+            if (dim) textureDims.push(dim);
+            const entry = texUrlsByIdx[idx];
+            if (entry) {
+              registry.register(entry.path, entry.url);
+              urlLabelMap.set(entry.url, entry.name);
             }
-            const detail = texErr instanceof Error ? texErr.message : String(texErr);
-            tileIssues.push(
-              createDiagnosticIssue({
-                severity: 'warning',
-                code: 'MISSING_TEXTURE',
-                tileId: tile.id,
-                tileName: tile.objName,
-                title: '貼圖解碼失敗',
-                reason: `無法解碼貼圖「${texPath}」，該表面將以純色顯示。`,
-                suggestion: '請確認影像格式為標準 JPG／PNG 且未損毀，或切換至「Power Save」降低貼圖負載。',
-                detail,
-              }),
-            );
+          }
+
+          processed = batchEnd;
+          const lastName = getBaseName(texPaths[batchEnd - 1]);
+          const cacheTag = cacheHits > 0 ? ` · ${cacheHits} cached` : '';
+          throttledDecodeProgress?.report({
+            percent: 42 + Math.round((processed / totalTex) * 26),
+            step: `[${tile.objName}] [decode] Texture (${processed}/${totalTex}) · ${lastName}${cacheTag}`,
+          });
+          await yielder.maybeYield(cfg.yieldBudgetMs, cfg.texturePauseMs);
+        }
+        throttledDecodeProgress?.flush();
+      } catch (err) {
+        // Ensure any Blob URLs produced by sibling workers in an aborted batch are revoked
+        for (const entry of texUrlsByIdx) {
+          if (entry && !registry.resolve(entry.path).startsWith('blob:')) {
+            try {
+              URL.revokeObjectURL(entry.url);
+            } catch {
+              // Ignore revoke errors
+            }
           }
         }
-        processed = batchEnd;
-        onProgress?.({
-          percent: 42 + Math.round((processed / totalTex) * 26),
-          step: `[${tile.objName}] [decode] Textures decoded (${processed}/${totalTex})`,
-        });
-        await yielder.maybeYield(cfg.yieldBudgetMs, cfg.texturePauseMs);
+        throttledDecodeProgress?.reset();
+        throw err;
       }
     }
 
@@ -1890,7 +2610,7 @@ export async function loadTileIntoBundle(
           );
           onProgress?.({
             percent: pctHint,
-            step: `[${tile.objName}] [warn] Slow (>15s): ${stalledStage} · 可按 Cancel 中止`,
+            step: `[${tile.objName}] [warn] Slow (>15s) in ${stalledStage} · 可按 Cancel 中止`,
           });
         });
       } else {
@@ -1900,6 +2620,7 @@ export async function loadTileIntoBundle(
 
     try {
       if (rawMtlText !== null) {
+        startWatchdog('loadTileIntoBundle:parseMtl', 72);
         onProgress?.({ percent: 72, step: `[${tile.objName}] [parse] Parsing MTL materials` });
         try {
           const cleanedMtl = normalizeMtlTexturePaths(rawMtlText)
@@ -1926,6 +2647,7 @@ export async function loadTileIntoBundle(
             .join('\n');
           const mtlLoader = new MTLLoader(manager);
           materials = mtlLoader.parse(cleanedMtl, '');
+          startWatchdog('preloadMtlMaterialsBatched:init', 72);
           onProgress?.({
             percent: 72,
             step: `[${tile.objName}] [upload] Preloading MTL textures for WebGL`,
@@ -1943,6 +2665,7 @@ export async function loadTileIntoBundle(
             signal,
             maxAnisotropy,
             totalTextureCountHint: totalTex,
+            onStage: startWatchdog,
           });
           disposeMtlTextures = preloadRes.disposeTextures;
         } catch (mtlErr) {
@@ -1968,7 +2691,7 @@ export async function loadTileIntoBundle(
 
       checkAborted();
       const objSizeMb = (rawObjText.length / (1024 * 1024)).toFixed(1);
-      startWatchdog(`preprocessing OBJ (${objSizeMb} MB)`, 78);
+      startWatchdog(`loadTileIntoBundle:preprocessObjText (${objSizeMb} MB)`, 78);
       onProgress?.({
         percent: 78,
         step: `[${tile.objName}] [parse] Preprocessing OBJ text (${objSizeMb} MB)`,
@@ -1983,7 +2706,7 @@ export async function loadTileIntoBundle(
       }
 
       checkAborted();
-      startWatchdog(`building mesh & BufferAttributes (${objSizeMb} MB)`, 79);
+      startWatchdog(`loadTileIntoBundle:OBJLoader.parse (${objSizeMb} MB)`, 79);
       onProgress?.({
         percent: 79,
         step: `[${tile.objName}] [mesh] Building meshes & BufferAttributes (${objSizeMb} MB)`,
@@ -2018,7 +2741,7 @@ export async function loadTileIntoBundle(
       const configuredTextures = new Set<THREE.Texture>();
       const configuredMaterials = new Set<THREE.Material>();
 
-      startWatchdog(`assigning materials & computing bounds (${meshes.length} meshes)`, 80);
+      startWatchdog(`loadTileIntoBundle:configureMeshes (0/${meshes.length})`, 80);
       onProgress?.({
         percent: 80,
         step: `[${tile.objName}] [mesh] Assigning materials & bounds (0/${meshes.length})${texPolicy.lightweight ? ' · light-tex' : ''}`,
@@ -2076,7 +2799,7 @@ export async function loadTileIntoBundle(
         const cfg = getThrottle();
         if ((i + 1) % cfg.meshChunkSize === 0 && i + 1 < meshes.length) {
           const pctNow = 80 + Math.round(((i + 1) / meshes.length) * 15);
-          startWatchdog(`assigning materials & bounds (${i + 1}/${meshes.length})`, pctNow);
+          startWatchdog(`loadTileIntoBundle:configureMeshes (${i + 1}/${meshes.length})`, pctNow);
           onProgress?.({
             percent: pctNow,
             step: `[${tile.objName}] [mesh] Assigning materials & bounds (${i + 1}/${meshes.length})`,
@@ -2086,7 +2809,7 @@ export async function loadTileIntoBundle(
       }
 
       checkAborted();
-      startWatchdog(`finalizing / first frame render (${meshes.length} meshes)`, 96);
+      startWatchdog(`loadTileIntoBundle:firstFrameRender (${meshes.length} meshes)`, 96);
       onProgress?.({
         percent: 96,
         step: `[${tile.objName}] [upload] Finalizing / First frame render (${meshes.length} meshes · ${configuredTextures.size} tex)`,
@@ -2094,7 +2817,7 @@ export async function loadTileIntoBundle(
       await waitPaintSafe(60);
 
       checkAborted();
-      startWatchdog(`finalizing tile hierarchy & HK1980 bounds`, 98);
+      startWatchdog('loadTileIntoBundle:finalizeAndAlign', 98);
       onProgress?.({
         percent: 98,
         step: `[${tile.objName}] [merge] Finalizing tile hierarchy & HK1980 bounds`,

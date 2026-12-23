@@ -71,12 +71,18 @@ import {
   PwaInstallButton,
 } from './components/PwaControls';
 import {
+  DEFAULT_MAX_RESIDENT_GPU_TABS,
+  PROGRESS_THROTTLE_MS,
   ZIP64_BOUNDARY_BYTES,
   ZipConcurrencyQueue,
   applyAxisOrientationAndCenter,
+  clearSessionTextureCache,
+  computeTabsToEvictForGpuLimit,
   createMonotonicProgressReporter,
+  createThrottledProgressReporter,
   disposeLoadedTile,
   disposeModelBundle,
+  evictBundleGpuResources,
   getTileWorldBounds,
   loadCsdiFolderArchive,
   loadCsdiZipArchive,
@@ -86,6 +92,7 @@ import {
   type AxisMode,
   type LoadedModelBundle,
   type MonotonicProgressReporter,
+  type ThrottledProgressReporter,
 } from './utils/zipSceneLoader';
 
 const ZIP_INPUT_ID = 'csdi-zip-file-input';
@@ -375,6 +382,8 @@ export default function App() {
   const pendingRestoreCameraRef = useRef<Map<string, CameraSnapshot>>(new Map());
   const tileBatchAbortRef = useRef<Map<string, AbortController>>(new Map());
   const tileProgressReporterRef = useRef<Map<string, MonotonicProgressReporter>>(new Map());
+  const tileThrottledProgressRef = useRef<Map<string, ThrottledProgressReporter>>(new Map());
+  const tabLastActiveRef = useRef<Map<string, number>>(new Map());
 
   const effectiveMode = useMemo(
     () => resolveEffectiveLoadingMode(modeSetting, deviceProfile.tier, fps),
@@ -419,8 +428,11 @@ export default function App() {
     const rt = runtimeMapRef.current.get(tabId);
     if (!rt) return;
     rt.abortController?.abort();
+    tileThrottledProgressRef.current.get(tabId)?.reset();
+    tileThrottledProgressRef.current.delete(tabId);
     disposeModelBundle(rt.bundle);
     runtimeMapRef.current.delete(tabId);
+    tabLastActiveRef.current.delete(tabId);
   }, []);
 
   // Cleanup all scenes on app unmount
@@ -633,6 +645,50 @@ export default function App() {
     [],
   );
 
+  const enforceGpuTabWatermark = useCallback((keepTabId: string) => {
+    const now = Date.now();
+    tabLastActiveRef.current.set(keepTabId, now);
+    const maxResident = throttleRef.current.mode === 'power-save' ? 1 : DEFAULT_MAX_RESIDENT_GPU_TABS;
+    const candidates = Array.from(runtimeMapRef.current.entries()).map(([id, rt]) => ({
+      tabId: id,
+      lastActiveAt: tabLastActiveRef.current.get(id) ?? 0,
+      loadedTileCount: rt.bundle?.loadedTiles.size ?? 0,
+    }));
+    const toEvict = computeTabsToEvictForGpuLimit(candidates, keepTabId, maxResident);
+    if (toEvict.length === 0) return;
+
+    const evictedSet = new Set(toEvict);
+    for (const evId of toEvict) {
+      const rt = runtimeMapRef.current.get(evId);
+      if (rt?.bundle) {
+        evictBundleGpuResources(rt.bundle);
+      }
+    }
+    setTabs((prev) =>
+      prev.map((t) => {
+        if (!evictedSet.has(t.id)) return t;
+        const rt = runtimeMapRef.current.get(t.id);
+        const bundle = rt?.bundle;
+        if (!bundle) return t;
+        const nextStatuses: Record<string, TileItemStatus> = {};
+        for (const tile of bundle.grouped.tiles) {
+          nextStatuses[tile.id] = bundle.failedTileIds.has(tile.id) ? 'error' : 'unloaded';
+        }
+        return {
+          ...t,
+          vertexCount: 0,
+          triangleCount: 0,
+          textureCount: 0,
+          estimatedMemoryBytes: 0,
+          tileStatuses: nextStatuses,
+          tileBookmarks: buildTileBookmarks(bundle.grouped.tiles, []),
+          loadedTileIds: [],
+          loadedTileNames: [],
+        };
+      }),
+    );
+  }, []);
+
   const handleSelectTab = useCallback(
     (nextTabId: string) => {
       if (nextTabId === activeTabId) return;
@@ -644,13 +700,15 @@ export default function App() {
           curRt.camera = vp.getCameraSnapshot();
         }
       }
+      tabLastActiveRef.current.set(nextTabId, Date.now());
       setActiveTabId(nextTabId);
       const target = tabs.find((t) => t.id === nextTabId);
       if (target) {
         syncViewportToTab(target);
       }
+      enforceGpuTabWatermark(nextTabId);
     },
-    [activeTabId, getOrCreateRuntime, syncViewportToTab, tabs],
+    [activeTabId, enforceGpuTabWatermark, getOrCreateRuntime, syncViewportToTab, tabs],
   );
 
   const handleAddTab = useCallback(() => {
@@ -707,6 +765,12 @@ export default function App() {
     for (const id of Array.from(runtimeMapRef.current.keys())) {
       disposeTabRuntime(id);
     }
+    tileProgressReporterRef.current.forEach((r) => r.reset());
+    tileProgressReporterRef.current.clear();
+    tileThrottledProgressRef.current.forEach((r) => r.reset());
+    tileThrottledProgressRef.current.clear();
+    tabLastActiveRef.current.clear();
+    clearSessionTextureCache();
     const fresh = createEmptyTab(tabSeqRef.current++);
     setTabs([fresh]);
     setActiveTabId(fresh.id);
@@ -722,6 +786,12 @@ export default function App() {
     for (const id of Array.from(runtimeMapRef.current.keys())) {
       disposeTabRuntime(id);
     }
+    tileProgressReporterRef.current.forEach((r) => r.reset());
+    tileProgressReporterRef.current.clear();
+    tileThrottledProgressRef.current.forEach((r) => r.reset());
+    tileThrottledProgressRef.current.clear();
+    tabLastActiveRef.current.clear();
+    clearSessionTextureCache();
     pendingRestoreCameraRef.current.clear();
     tabSeqRef.current = 2;
     const fresh = createEmptyTab(1);
@@ -788,6 +858,7 @@ export default function App() {
         drawerOpen: bundle.grouped.tiles.length > 1 && window.innerWidth >= 640,
         drawerView: 'tiles',
       });
+      enforceGpuTabWatermark(tabId);
 
       if (activeTabRef.current?.id === tabId) {
         const vp = viewportRef.current;
@@ -1270,6 +1341,8 @@ export default function App() {
   const handleCancelTileLoad = useCallback((tabId: string) => {
     tileBatchAbortRef.current.get(tabId)?.abort();
     tileBatchAbortRef.current.delete(tabId);
+    tileThrottledProgressRef.current.get(tabId)?.reset();
+    tileThrottledProgressRef.current.delete(tabId);
     tileProgressReporterRef.current.get(tabId)?.reset();
     tileProgressReporterRef.current.delete(tabId);
     setTileLoadProgressByTab((prev) => ({ ...prev, [tabId]: null }));
@@ -1297,10 +1370,17 @@ export default function App() {
       const bundle = rt.bundle;
 
       let reporter = tileProgressReporterRef.current.get(tabId);
-      if (!reporter || !batchMeta) {
-        reporter = createMonotonicProgressReporter((upd) => {
+      let throttled = tileThrottledProgressRef.current.get(tabId);
+      if (!reporter || !throttled || !batchMeta) {
+        throttled?.reset();
+        const nextThrottled = createThrottledProgressReporter((upd) => {
           setTileLoadProgressByTab((prev) => ({ ...prev, [tabId]: upd }));
+        }, PROGRESS_THROTTLE_MS);
+        throttled = nextThrottled;
+        reporter = createMonotonicProgressReporter((upd) => {
+          nextThrottled.report(upd);
         });
+        tileThrottledProgressRef.current.set(tabId, nextThrottled);
         tileProgressReporterRef.current.set(tabId, reporter);
       }
       const singleAbort = batchMeta?.signal ? null : new AbortController();
@@ -1347,8 +1427,12 @@ export default function App() {
               activeSignal,
             );
             syncStatsFromBundle(tabId, bundle);
+            enforceGpuTabWatermark(tabId);
             viewportRef.current?.requestRender();
             if (!batchMeta) {
+              throttled?.flush();
+              throttled?.reset();
+              tileThrottledProgressRef.current.delete(tabId);
               reporter?.reset();
               tileProgressReporterRef.current.delete(tabId);
               setTileLoadProgressByTab((prev) => ({ ...prev, [tabId]: null }));
@@ -1393,13 +1477,15 @@ export default function App() {
           ),
         );
         if (!batchMeta) {
+          throttled?.reset();
+          tileThrottledProgressRef.current.delete(tabId);
           reporter?.reset();
           tileProgressReporterRef.current.delete(tabId);
           setTileLoadProgressByTab((prev) => ({ ...prev, [tabId]: null }));
         }
       }
     },
-    [activeTab, syncStatsFromBundle],
+    [activeTab, enforceGpuTabWatermark, syncStatsFromBundle],
   );
 
   const handleQuickPreviewTile = useCallback(
@@ -2283,12 +2369,12 @@ export default function App() {
 
         {/* Loading / Queued Progress Overlay */}
         {(activeTab?.status === 'loading' || activeTab?.status === 'queued') && (
-          <div className="absolute inset-0 z-20 flex items-center justify-center p-4 bg-slate-950/85">
-            <div className="w-full max-w-md rounded-2xl border border-white/10 bg-slate-900 p-6 text-center">
+          <div className="absolute inset-0 z-45 flex items-center justify-center p-4 pb-[calc(11rem+env(safe-area-inset-bottom))] sm:pb-8 overflow-y-auto bg-slate-950/85">
+            <div className="w-full max-w-md rounded-2xl border border-white/10 bg-slate-900 p-6 text-center shadow-2xl">
               <h2 className="text-base font-semibold text-slate-100 mb-1 truncate">
                 {activeTab.title}
               </h2>
-              <p className="text-xs text-slate-400 mb-4" data-testid="progress-step">
+              <p className="text-xs text-slate-400 mb-4 break-words" data-testid="progress-step">
                 {activeTab.step || 'Processing...'}
               </p>
               <div className="w-full h-2.5 rounded-full bg-slate-800 overflow-hidden mb-2">
@@ -2303,6 +2389,7 @@ export default function App() {
               </div>
               <button
                 type="button"
+                data-testid="loading-cancel-btn"
                 onClick={() => {
                   const rt = runtimeMapRef.current.get(activeTab.id);
                   rt?.abortController?.abort();
@@ -2314,7 +2401,7 @@ export default function App() {
                     errorMessage: null,
                   });
                 }}
-                className="min-h-[40px] px-4 rounded-lg border border-white/10 bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 cursor-pointer"
+                className="min-h-[44px] px-5 rounded-lg border border-white/15 bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-100 cursor-pointer"
               >
                 Cancel
               </button>
